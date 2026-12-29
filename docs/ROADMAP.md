@@ -9,12 +9,12 @@ This roadmap tracks the evolution of `pytest-ast-impact` from its v0.1.0 statele
 **Theme:** Fast, zero-baseline, worktree-safe AST test selection with sound fail-safe fallbacks.
 
 - [x] Formal architecture specification and roadmap
-- [ ] Installable `pytest11` package (`pyproject.toml`, Python `>=3.11`, zero extra runtime dependencies beyond `pytest>=7.0`)
-- [ ] Worktree-safe Git diff engine (`git_diff.py`): `git rev-parse --show-toplevel`, `git merge-base`, staged/unstaged/untracked files, deleted-file retention, `-z` null-delimited parsing, fail-safe `GitDiffError`
-- [ ] Static AST reverse-dependency graph (`graph.py`): `ast.Import` and absolute/relative `ast.ImportFrom` (including `from pkg import submod`), parent package prefixes, circular import safety, transitive test-helper propagation
-- [ ] Configuration & invalidation engine (`config.py`): `[tool.pytest_ast_impact]` in `pyproject.toml`, `global_invalidators`, recursive `fallback_globs`, `extra_deps` mappings, `empty_exit_zero`
-- [ ] Pytest hook integration (`plugin.py`): `--impacted-only`, `--impact-base-ref`, `--impact-report`, `--impact-explain`, `pytest_ignore_collect`, `pytest_report_header`, `pytest_terminal_summary`, `pytest_sessionfinish`
-- [ ] Full unit + `pytester` integration test suite covering all 8 acceptance criteria, plus `ruff` and `mypy` verification
+- [x] Installable `pytest11` package (`pyproject.toml`, Python `>=3.11`, zero extra runtime dependencies beyond `pytest>=7.0`)
+- [x] Worktree-safe Git diff engine (`git_diff.py`): `git rev-parse --show-toplevel`, `git merge-base`, staged/unstaged/untracked files, deleted-file retention, `-z` null-delimited parsing, fail-safe `GitDiffError`
+- [x] Static AST reverse-dependency graph (`graph.py`): `ast.Import` and absolute/relative `ast.ImportFrom` (including `from pkg import submod`), parent package prefixes, circular import safety, transitive test-helper propagation
+- [x] Configuration & invalidation engine (`config.py`): `[tool.pytest_ast_impact]` in `pyproject.toml`, `global_invalidators`, recursive `fallback_globs`, `extra_deps` mappings, `empty_exit_zero`
+- [x] Pytest hook integration (`plugin.py`): `--impacted-only`, `--impact-base-ref`, `--impact-report`, `--impact-explain`, `pytest_ignore_collect`, `pytest_report_header`, `pytest_terminal_summary`, `pytest_sessionfinish`
+- [x] Full unit + `pytester` integration test suite covering all 8 acceptance criteria, plus `ruff` and `mypy` verification
 
 ---
 

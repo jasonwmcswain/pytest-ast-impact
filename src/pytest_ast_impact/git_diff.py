@@ -34,9 +34,7 @@ def _parse_null_separated_paths(raw: bytes) -> list[str]:
     if not raw:
         return []
     return [
-        entry.decode("utf-8", errors="surrogateescape")
-        for entry in raw.split(b"\x00")
-        if entry
+        entry.decode("utf-8", errors="surrogateescape") for entry in raw.split(b"\x00") if entry
     ]
 
 

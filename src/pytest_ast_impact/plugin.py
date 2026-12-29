@@ -162,7 +162,8 @@ def serialize_report(plan: ImpactPlan) -> dict[str, Any]:
 def _store_state(config: pytest.Config, plan: ImpactPlan, plugin_cfg: PluginConfig) -> None:
     config.stash[PLAN_KEY] = plan
     config.stash[CONFIG_KEY] = plugin_cfg
-    setattr(config, "_ast_impact_plan", plan)
+    config_any: Any = config
+    config_any._ast_impact_plan = plan
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -213,9 +214,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
     if is_error_fallback and plan.fallback_reason:
         config.issue_config_time_warning(
-            UserWarning(
-                f"pytest-ast-impact falling back to full suite: {plan.fallback_reason}"
-            ),
+            UserWarning(f"pytest-ast-impact falling back to full suite: {plan.fallback_reason}"),
             stacklevel=2,
         )
 
@@ -249,9 +248,7 @@ def pytest_report_header(config: pytest.Config) -> list[str] | None:
             f"changed files, base={plan.base_ref}, {plan.analysis_ms}ms)"
         ]
 
-    return [
-        f"ast-impact: full_fallback (reason: {plan.fallback_reason}, base={plan.base_ref})"
-    ]
+    return [f"ast-impact: full_fallback (reason: {plan.fallback_reason}, base={plan.base_ref})"]
 
 
 def pytest_terminal_summary(

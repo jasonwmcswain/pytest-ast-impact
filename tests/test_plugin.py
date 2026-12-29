@@ -36,9 +36,8 @@ def _create_monolith_repo(
     _git(repo, "config", "user.name", "Test User")
     _git(repo, "config", "user.email", "test@example.com")
 
-    pyproject_text = (
-        '[tool.pytest.ini_options]\npythonpath = ["src"]\n'
-        + ("\n" + extra_pyproject.strip() + "\n" if extra_pyproject.strip() else "")
+    pyproject_text = '[tool.pytest.ini_options]\npythonpath = ["src"]\n' + (
+        "\n" + extra_pyproject.strip() + "\n" if extra_pyproject.strip() else ""
     )
     _write(repo / "pyproject.toml", pyproject_text)
     _write(repo / "README.md", "# Demo\n")
@@ -252,7 +251,9 @@ def test_directory_traversal_and_conftest_fixtures_preserved(pytester: pytest.Py
     )
     _write(
         repo / "tests" / "web" / "nested" / "test_deep.py",
-        "from pkg.web import b\n\ndef test_deep(magic):\n    assert b.render() == 2 and magic == 99\n",
+        "from pkg.web import b\n\n"
+        "def test_deep(magic):\n"
+        "    assert b.render() == 2 and magic == 99\n",
     )
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "add nested test and fixture")
@@ -276,8 +277,7 @@ def test_extra_deps_selects_mapped_tests_for_non_python_asset(pytester: pytest.P
     repo = _create_monolith_repo(
         pytester.path,
         extra_pyproject=(
-            "[tool.pytest_ast_impact.extra_deps]\n"
-            '"src/pkg/web/templates/**" = ["tests/web/**"]'
+            '[tool.pytest_ast_impact.extra_deps]\n"src/pkg/web/templates/**" = ["tests/web/**"]'
         ),
     )
     _write(repo / "src" / "pkg" / "web" / "templates" / "home.html", "<h1>Hi</h1>\n")

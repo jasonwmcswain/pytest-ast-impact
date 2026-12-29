@@ -72,9 +72,7 @@ def _parse_extra_deps(raw: Any) -> dict[str, tuple[str, ...]]:
         elif isinstance(targets, list) and all(isinstance(t, str) for t in targets):
             parsed[src_glob] = tuple(targets)
         else:
-            raise ConfigError(
-                f"Expected string or list of strings for extra_deps['{src_glob}']."
-            )
+            raise ConfigError(f"Expected string or list of strings for extra_deps['{src_glob}'].")
     return parsed
 
 
