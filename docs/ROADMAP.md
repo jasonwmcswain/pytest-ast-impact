@@ -31,7 +31,7 @@ This roadmap tracks the evolution of `pytest-ast-impact` from its v0.1.0 statele
 
 ---
 
-## v0.3.0 — Barrel Precision, Ancestor Pruning & Diagnostics (Current Milestone)
+## v0.3.0 — Barrel Precision, Ancestor Pruning & Diagnostics (Completed)
 
 **Theme:** Eliminate false fan-out through barrel `__init__.py` modules and non-test helpers while preserving 100% soundness and surfacing unmatched `sync_config_globs` diagnostics.
 
@@ -44,33 +44,35 @@ This roadmap tracks the evolution of `pytest-ast-impact` from its v0.1.0 statele
 
 ---
 
-## v0.4.0 — Modular Monolith Ergonomics & Parallel Execution
+## v0.4.0 — Subtype DI Precision, Diff-Hunk Symbol Scoping, Provenance Tracing & Boundaries (Current Milestone)
+
+**Theme:** Eliminate composition-root collapse and sibling-subtype boomeranging, narrow propagation to changed AST symbols, and surface shortest-path provenance traces and opt-in boundary seams.
+
+- [x] v0.4.0 design specification (`docs/superpowers/specs/2026-12-29-v04-subtype-symbols-provenance-design.md`)
+- [x] Direct-only, anti-boomerang `SubtypeAdapter`: `di.subtype_propagation = "direct"` (default) and `di.prune_sibling_subtypes = true` (default) preventing composition-root collapse and sibling-implementation boomeranging
+- [x] Diff-hunk line extraction (`git_diff.py`: `parse_unified_diff_hunks`, `get_changed_lines`) and AST symbol-level scoping (`symbols.py`: `map_changed_lines_to_symbols`, `ModuleSymbolGraph`, `is_subtype_only_consumer`) with 100% fail-safe whole-module fallback on top-level/structural edits and `symbol_level_diff = false` toggle
+- [x] Shortest-path provenance (`--impact-trace=<test_path>`) and top fan-out hub reporting (`top_fanout_hubs` in `--impact-explain`; `"top_hubs"` and `"traces"` in `--impact-report` JSON)
+- [x] Opt-in `[tool.pytest_ast_impact.boundaries]` (`stop_traversal_globs`, `ignore_lazy_imports_in`) for isolating multi-command CLI dispatchers while preserving 100% sound unconfigured defaults
+
+---
+
+## v0.5.0 — Modular Monolith Ergonomics & Parallel Execution
 
 **Theme:** Reduce unnecessary full-suite fallbacks and support real-world monolith test runners.
 
 - **Directory-scoped `conftest.py` invalidation:** Treat subdirectory `tests/<module>/conftest.py` edits as invalidating only `tests/<module>/**` instead of triggering a full 10k-test fallback, while keeping root `conftest.py` / `tests/conftest.py` as full-suite invalidators.
 - **`pytest-xdist` coordination:** Compute `ImpactPlan` once on the xdist controller and serialize the selected file set to workers so `-n auto` runs never re-parse the AST N times or diverge across workers.
 - **Flat / non-`src/` & PEP 420 namespace package support:** Auto-detect top-level package layouts when `src/` is absent, and handle implicit namespace packages cleanly.
-- **Dependency chain explanations (`--impact-explain` v2):** Print the exact shortest import path explaining *why* each test file was selected (e.g., `src/app/core/auth.py -> src/app/web/views.py -> tests/web/test_login.py`).
 - **Explicit `--impact-changed-files` override:** Allow CI or orchestrators to pass an explicit list of changed files (bypassing `git diff` when operating on shallow clones or custom VCS).
 
 ---
 
-## v0.5.0 — Fine-Grained Precision & Large-Scale Performance
+## v0.6.0 — Large-Scale Performance & Ecosystem Integrations
 
-**Theme:** Higher precision on shared core modules and sub-second selection at 50k+ files.
+**Theme:** Sub-second selection at 50k+ files, framework packs, and optional hybrid coverage bridges.
 
-- **Function/symbol-level AST narrowing (opt-in):** Analyze `ast.FunctionDef` / `ast.ClassDef` diff hunks and imported symbol bindings (`from pkg.core.utils import foo`) so editing an unrelated helper inside a large `utils.py` does not trigger tests that only import `bar`.
 - **Opt-in mtime/content-hash AST parse cache:** Local per-worktree cache (e.g., `.pytest_cache/v/ast_impact/`) storing per-file parsed imports keyed by `(mtime_ns, size, sha256)` — strictly read-only safe and worktree-local, keeping cold start zero while dropping repeated runs from ~500ms to <50ms.
 - **Benchmark harness:** Synthetic 1,000-file / 10,000-test modular monolith benchmark suite tracking analysis latency and collection speedup in CI.
-
----
-
-## v0.6.0 — Ecosystem, CI & Hybrid RTS
-
-**Theme:** Production packaging, CI integrations, and optional hybrid coverage bridges.
-
-- **PyPI release pipeline:** Automated wheel/sdist builds, `pytest` compatibility matrix (Python 3.11–3.13, pytest 7/8/9), and release notes.
 - **CI integration guides & GitHub Actions examples:** Drop-in workflows pairing fast PR/worktree `--impacted-only` runs with full-suite merge queues.
 - **Framework adapter packs:** Expanded third-party rule packs for Django (`INSTALLED_APPS`, URLconfs), Celery tasks, and plugin registries.
 - **Hybrid coverage bridge (optional `blasttest` / `coverage.py` export):** Allow merging an optional read-only CI coverage map with live worktree AST analysis for teams needing dynamic-import recall without local `.testmondata` mutation.

@@ -1235,3 +1235,421 @@ def test_unmatched_sync_config_diagnostic_and_extra_deps_suppression(
     payload_covered = json.loads(report_covered.read_text(encoding="utf-8"))
     assert payload_covered["selected_test_files"] == ["tests/cli/test_c.py"]
     assert payload_covered["unmatched_sync_configs"] == []
+
+
+def _create_stagerail_style_repo(
+    repo: Path,
+    *,
+    extra_pyproject: str = "",
+) -> Path:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+
+    pyproject_text = '[tool.pytest.ini_options]\npythonpath = ["src"]\n' + (
+        "\n" + extra_pyproject.strip() + "\n" if extra_pyproject.strip() else ""
+    )
+    _write(repo / "pyproject.toml", pyproject_text)
+
+    _write(repo / "src" / "pkg" / "__init__.py", "")
+    _write(repo / "src" / "pkg" / "contracts" / "__init__.py", "")
+    _write(
+        repo / "src" / "pkg" / "contracts" / "tickets.py",
+        "class TicketPort:\n    def list_open(self) -> list[str]:\n        return []\n",
+    )
+    _write(repo / "src" / "pkg" / "tickets" / "__init__.py", "")
+    _write(
+        repo / "src" / "pkg" / "tickets" / "jira.py",
+        "from pkg.contracts.tickets import TicketPort\n\n"
+        "class JiraClient(TicketPort):\n"
+        "    def list_open(self) -> list[str]:\n"
+        "        return ['JIRA-1']\n",
+    )
+    _write(
+        repo / "src" / "pkg" / "tickets" / "linear.py",
+        "from pkg.contracts.tickets import TicketPort\n\n"
+        "class LinearClient(TicketPort):\n"
+        "    def list_open(self) -> list[str]:\n"
+        "        return ['LIN-1']\n",
+    )
+    _write(repo / "src" / "pkg" / "dashboard" / "__init__.py", "")
+    _write(
+        repo / "src" / "pkg" / "dashboard" / "deps.py",
+        "class DashboardDeps:\n"
+        "    def title(self) -> str:\n"
+        "        return 'v1'\n\n"
+        "def unused_helper() -> int:\n"
+        "    return 1\n",
+    )
+    _write(repo / "src" / "pkg" / "composition" / "__init__.py", "")
+    _write(
+        repo / "src" / "pkg" / "composition" / "container.py",
+        "from pkg.contracts.tickets import TicketPort\n"
+        "from pkg.dashboard.deps import DashboardDeps\n\n"
+        "class UnconfiguredTicket(TicketPort):\n"
+        "    def list_open(self) -> list[str]:\n"
+        "        return []\n\n"
+        "def build_fastapi_app() -> str:\n"
+        "    return DashboardDeps().title()\n\n"
+        "def build_config_source() -> str:\n"
+        "    return 'env'\n",
+    )
+
+    _write(
+        repo / "tests" / "dashboard" / "test_dashboard.py",
+        "from pkg.composition.container import build_fastapi_app\n\n"
+        "def test_dashboard():\n    assert build_fastapi_app().startswith('v')\n",
+    )
+    _write(
+        repo / "tests" / "cli" / "test_validate.py",
+        "from pkg.composition.container import build_config_source\n\n"
+        "def test_validate():\n    assert build_config_source() == 'env'\n",
+    )
+    _write(
+        repo / "tests" / "tickets" / "test_jira.py",
+        "from pkg.tickets.jira import JiraClient\n\n"
+        "def test_jira():\n    assert JiraClient().list_open() == ['JIRA-1']\n",
+    )
+    _write(
+        repo / "tests" / "tickets" / "test_linear.py",
+        "from pkg.tickets.linear import LinearClient\n\n"
+        "def test_linear():\n    assert LinearClient().list_open() == ['LIN-1']\n",
+    )
+    _write(
+        repo / "tests" / "tickets" / "test_ticket_consumer.py",
+        "from pkg.contracts.tickets import TicketPort\n\n"
+        "def test_ticket_consumer():\n    assert TicketPort().list_open() == []\n",
+    )
+
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "initial stagerail-style repo")
+    return repo.resolve()
+
+
+def test_v04_composition_root_subtype_and_symbol_scoping_end_to_end(
+    pytester: pytest.Pytester,
+) -> None:
+    repo = _create_stagerail_style_repo(pytester.path)
+
+    # 1. Body-only edit to DashboardDeps selects ONLY dashboard test:
+    #    - No transitive SubtypeAdapter collapse via UnconfiguredTicket(TicketPort)
+    #    - No taint of unrelated build_config_source -> test_validate.py
+    _write(
+        repo / "src" / "pkg" / "dashboard" / "deps.py",
+        "class DashboardDeps:\n"
+        "    def title(self) -> str:\n"
+        "        return 'v2'\n\n"
+        "def unused_helper() -> int:\n"
+        "    return 1\n",
+    )
+    report_body = repo / "body_edit.json"
+    res_body = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+        f"--impact-report={report_body}",
+    )
+    assert res_body.ret == pytest.ExitCode.OK
+    res_body.assert_outcomes(passed=1)
+    payload_body = json.loads(report_body.read_text(encoding="utf-8"))
+    assert payload_body["selected_test_files"] == ["tests/dashboard/test_dashboard.py"]
+
+    # 2. Directly editing JiraClient(TicketPort) selects jira + TicketPort consumer tests,
+    #    while pruning boomerang into sibling LinearClient(TicketPort).
+    _git(repo, "checkout", "--", "src/pkg/dashboard/deps.py")
+    _write(
+        repo / "src" / "pkg" / "tickets" / "jira.py",
+        "from pkg.contracts.tickets import TicketPort\n\n"
+        "class JiraClient(TicketPort):\n"
+        "    def list_open(self) -> list[str]:\n"
+        "        return ['JIRA-1']  # body edit\n",
+    )
+    report_jira = repo / "jira_edit.json"
+    res_jira = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+        f"--impact-report={report_jira}",
+    )
+    assert res_jira.ret == pytest.ExitCode.OK
+    res_jira.assert_outcomes(passed=2)
+    payload_jira = json.loads(report_jira.read_text(encoding="utf-8"))
+    assert payload_jira["selected_test_files"] == [
+        "tests/tickets/test_jira.py",
+        "tests/tickets/test_ticket_consumer.py",
+    ]
+
+
+def test_v04_top_level_edit_and_symbol_level_diff_false_failsafe(
+    pytester: pytest.Pytester,
+) -> None:
+    repo = _create_stagerail_style_repo(pytester.path)
+
+    # 1. Top-level edit to dashboard/deps.py falls back to whole-module "*" dirty,
+    #    tainting container.py as whole-module and selecting both dashboard and validate tests.
+    _write(
+        repo / "src" / "pkg" / "dashboard" / "deps.py",
+        "MODULE_FLAG = True\n\n"
+        "class DashboardDeps:\n"
+        "    def title(self) -> str:\n"
+        "        return 'v1'\n\n"
+        "def unused_helper() -> int:\n"
+        "    return 1\n",
+    )
+    report_top = repo / "top_level.json"
+    res_top = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+        f"--impact-report={report_top}",
+    )
+    assert res_top.ret == pytest.ExitCode.OK
+    res_top.assert_outcomes(passed=2)
+    payload_top = json.loads(report_top.read_text(encoding="utf-8"))
+    assert payload_top["selected_test_files"] == [
+        "tests/cli/test_validate.py",
+        "tests/dashboard/test_dashboard.py",
+    ]
+
+    # 2. Setting symbol_level_diff = false also treats a body-only edit as whole-module dirty.
+    _git(repo, "checkout", "--", "src/pkg/dashboard/deps.py")
+    _write(
+        repo / "pyproject.toml",
+        '[tool.pytest.ini_options]\npythonpath = ["src"]\n\n'
+        "[tool.pytest_ast_impact]\nsymbol_level_diff = false\n",
+    )
+    _git(repo, "commit", "-am", "disable symbol_level_diff")
+
+    _write(
+        repo / "src" / "pkg" / "dashboard" / "deps.py",
+        "class DashboardDeps:\n"
+        "    def title(self) -> str:\n"
+        "        return 'v3'\n\n"
+        "def unused_helper() -> int:\n"
+        "    return 1\n",
+    )
+    report_disabled = repo / "symbol_disabled.json"
+    res_disabled = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+        f"--impact-report={report_disabled}",
+    )
+    assert res_disabled.ret == pytest.ExitCode.OK
+    res_disabled.assert_outcomes(passed=2)
+    payload_disabled = json.loads(report_disabled.read_text(encoding="utf-8"))
+    assert payload_disabled["selected_test_files"] == [
+        "tests/cli/test_validate.py",
+        "tests/dashboard/test_dashboard.py",
+    ]
+
+
+def test_v04_impact_trace_top_hubs_and_report_schema(pytester: pytest.Pytester) -> None:
+    repo = _create_monolith_repo(
+        pytester.path,
+        extra_pyproject=(
+            '[tool.pytest_ast_impact.extra_deps]\n"src/pkg/core/a.py" = ["tests/cli/test_c.py"]'
+        ),
+    )
+    _write(
+        repo / "src" / "pkg" / "core" / "a.py",
+        "def value() -> int:\n    return 1  # edited\n",
+    )
+    report_path = repo / "trace_report.json"
+
+    # 1. Exact path trace + --impact-explain + --impact-report
+    res = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+        "--impact-explain",
+        "--impact-trace=tests/web/test_b.py",
+        f"--impact-report={report_path}",
+    )
+    assert res.ret == pytest.ExitCode.OK
+    res.assert_outcomes(passed=3)
+    res.stdout.fnmatch_lines(
+        [
+            "*ast-impact explanation*",
+            "*top_fanout_hubs:*",
+            "*pkg.web.b (+* tests)*",
+            "*ast-impact trace*",
+            "tests/web/test_b.py:",
+            "*pkg.core.a*",
+            "*--[[]import[]]-->*pkg.web.b*",
+            "*--[[]*[]]--> tests/web/test_b.py*",
+        ]
+    )
+
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    assert "top_hubs" in payload
+    assert isinstance(payload["top_hubs"], list)
+    assert len(payload["top_hubs"]) >= 1
+    assert {"node", "count", "edge_kind"} <= set(payload["top_hubs"][0].keys())
+    assert "traces" in payload
+    assert "tests/web/test_b.py" in payload["traces"]
+    assert payload["traces"]["tests/web/test_b.py"][-1]["target"] == "tests/web/test_b.py"
+    assert payload["traces"]["tests/cli/test_c.py"] == [
+        {
+            "source": "extra_deps",
+            "target": "tests/cli/test_c.py",
+            "edge_kind": "extra_deps",
+            "detail": "",
+        }
+    ]
+
+    # 2. Suffix match without --impact-explain works independently
+    res_suffix = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+        "--impact-trace=test_c.py",
+    )
+    assert res_suffix.ret == pytest.ExitCode.OK
+    assert "ast-impact explanation" not in res_suffix.stdout.str()
+    res_suffix.stdout.fnmatch_lines(
+        [
+            "*ast-impact trace*",
+            "tests/cli/test_c.py:",
+            "  extra_deps",
+            "    --[extra_deps]--> tests/cli/test_c.py",
+        ]
+    )
+
+    # 3. Unselected test prints '<target>: not selected'
+    res_missing = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+        "--impact-trace=tests/nonexistent/test_nope.py",
+    )
+    assert res_missing.ret == pytest.ExitCode.OK
+    res_missing.stdout.fnmatch_lines(
+        [
+            "*ast-impact trace*",
+            "tests/nonexistent/test_nope.py: not selected",
+        ]
+    )
+
+
+def test_v04_boundaries_ignore_lazy_imports_and_stop_traversal_globs(
+    pytester: pytest.Pytester,
+) -> None:
+    # 1. ignore_lazy_imports_in isolates lazy-imported subcommand handlers
+    repo = _create_stagerail_style_repo(
+        pytester.path,
+        extra_pyproject=(
+            "[tool.pytest_ast_impact.boundaries]\n"
+            'ignore_lazy_imports_in = ["src/pkg/cli/serve.py"]\n'
+        ),
+    )
+    _write(repo / "src" / "pkg" / "cli" / "__init__.py", "")
+    _write(
+        repo / "src" / "pkg" / "cli" / "serve.py",
+        "def run_serve() -> str:\n"
+        "    from pkg.dashboard.deps import DashboardDeps\n"
+        "    return DashboardDeps().title()\n",
+    )
+    _write(
+        repo / "tests" / "cli" / "test_serve.py",
+        "from pkg.cli.serve import run_serve\n\ndef test_serve():\n    assert run_serve()\n",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add lazy-import cli serve dispatcher")
+
+    _write(
+        repo / "src" / "pkg" / "dashboard" / "deps.py",
+        "class DashboardDeps:\n"
+        "    def title(self) -> str:\n"
+        "        return 'v2'\n\n"
+        "def unused_helper() -> int:\n"
+        "    return 1\n",
+    )
+    report_lazy = repo / "lazy_boundary.json"
+    res_lazy = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+        f"--impact-report={report_lazy}",
+    )
+    assert res_lazy.ret == pytest.ExitCode.OK
+    res_lazy.assert_outcomes(passed=1)
+    payload_lazy = json.loads(report_lazy.read_text(encoding="utf-8"))
+    assert payload_lazy["selected_test_files"] == ["tests/dashboard/test_dashboard.py"]
+
+    # 2. stop_traversal_globs stops src -> src outbound propagation while allowing direct tests
+    _git(repo, "checkout", "--", "src/pkg/dashboard/deps.py")
+    _write(
+        repo / "pyproject.toml",
+        '[tool.pytest.ini_options]\npythonpath = ["src"]\n\n'
+        "[tool.pytest_ast_impact.boundaries]\n"
+        'stop_traversal_globs = ["src/pkg/cli/serve.py"]\n',
+    )
+    _write(
+        repo / "src" / "pkg" / "cli" / "serve.py",
+        "from pkg.dashboard.deps import DashboardDeps\n\n"
+        "def run_serve() -> str:\n"
+        "    return DashboardDeps().title()\n",
+    )
+    _write(
+        repo / "src" / "pkg" / "cli" / "other.py",
+        "from pkg.cli.serve import run_serve\n\n"
+        "def invoke_other() -> str:\n    return run_serve()\n",
+    )
+    _write(
+        repo / "tests" / "cli" / "test_other.py",
+        "from pkg.cli.other import invoke_other\n\ndef test_other():\n    assert invoke_other()\n",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "configure stop_traversal_globs on cli/serve.py")
+
+    _write(
+        repo / "src" / "pkg" / "dashboard" / "deps.py",
+        "class DashboardDeps:\n"
+        "    def title(self) -> str:\n"
+        "        return 'v3'\n\n"
+        "def unused_helper() -> int:\n"
+        "    return 1\n",
+    )
+    report_stop = repo / "stop_boundary.json"
+    res_stop = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+        f"--impact-report={report_stop}",
+    )
+    assert res_stop.ret == pytest.ExitCode.OK
+    res_stop.assert_outcomes(passed=2)
+    payload_stop = json.loads(report_stop.read_text(encoding="utf-8"))
+    assert payload_stop["selected_test_files"] == [
+        "tests/cli/test_serve.py",
+        "tests/dashboard/test_dashboard.py",
+    ]

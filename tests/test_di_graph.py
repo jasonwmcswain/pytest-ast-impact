@@ -8,10 +8,11 @@ from pathlib import Path
 import pytest
 
 import pytest_ast_impact.graph as graph_mod
-from pytest_ast_impact.config import DIConfig, DIReportSummary
+from pytest_ast_impact.config import DIConfig, DIReportSummary, HubStat
 from pytest_ast_impact.di.base import GeneratedBindings
 from pytest_ast_impact.graph import (
     analyze_impact_graph,
+    analyze_impact_graph_detailed,
     build_analysis_context,
     extract_symbol_imports,
 )
@@ -672,3 +673,247 @@ def test_package_attribute_barrel_di_recall(tmp_path: Path) -> None:
         di_cfg=DIConfig(enabled=True, adapters=("subtype",)),
     )
     assert affected == frozenset({test_users})
+
+
+def test_direct_only_subtype_prevents_composition_root_collapse(tmp_path: Path) -> None:
+    """AC 1: Transitive visit to container with UnconfiguredTicket(TicketPort) must not collapse."""
+    root = tmp_path.resolve()
+    src = root / "src"
+    tests = root / "tests"
+
+    _write(src / "pkg" / "__init__.py", "")
+    _write(src / "pkg" / "tickets" / "__init__.py", "")
+    _write(
+        src / "pkg" / "tickets" / "protocols.py",
+        (
+            "from typing import Protocol\n"
+            "class TicketPort(Protocol):\n"
+            "    def fetch(self) -> str: ...\n"
+        ),
+    )
+    jira_py = _write(
+        src / "pkg" / "tickets" / "jira.py",
+        (
+            "from pkg.tickets.protocols import TicketPort\n"  # line 1
+            "class JiraClient(TicketPort):\n"  # line 2
+            "    def fetch(self) -> str:\n"  # line 3
+            "        return 'jira'\n"  # line 4
+            "\n"  # line 5
+            "class UnrelatedHelper:\n"  # line 6
+            "    def noop(self) -> int:\n"  # line 7
+            "        return 0\n"  # line 8
+        ),
+    )
+    _write(src / "pkg" / "dashboard" / "__init__.py", "")
+    deps_py = _write(src / "pkg" / "dashboard" / "deps.py", "class DashboardDeps:\n    pass\n")
+    _write(src / "pkg" / "composition" / "__init__.py", "")
+    _write(
+        src / "pkg" / "composition" / "container.py",
+        (
+            "from pkg.dashboard.deps import DashboardDeps\n"
+            "from pkg.tickets.protocols import TicketPort\n"
+            "\n"
+            "class UnconfiguredTicket(TicketPort):\n"
+            "    def fetch(self) -> str:\n"
+            "        return 'none'\n"
+            "\n"
+            "def build_dashboard():\n"
+            "    return DashboardDeps()\n"
+        ),
+    )
+
+    test_dashboard = _write(
+        tests / "test_dashboard.py", "from pkg.composition.container import build_dashboard\n"
+    )
+    test_ticket_consumer = _write(
+        tests / "test_ticket_consumer.py", "from pkg.tickets.protocols import TicketPort\n"
+    )
+    _write(tests / "test_jira.py", "from pkg.tickets.jira import JiraClient\n")
+
+    # Default subtype_propagation="direct": editing deps.py must not fire container->protocols.
+    direct_res = analyze_impact_graph_detailed(
+        changed_files=frozenset({deps_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        di_cfg=DIConfig(enabled=True, adapters=("subtype",)),
+    )
+    assert direct_res.affected_tests == frozenset({test_dashboard})
+    assert direct_res.di_summary is not None
+    assert direct_res.di_summary.edges_traversed == 0
+
+    # subtype_propagation="transitive" without container_modules fires container->protocols.
+    transitive_res = analyze_impact_graph_detailed(
+        changed_files=frozenset({deps_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        di_cfg=DIConfig(
+            enabled=True,
+            adapters=("subtype",),
+            subtype_propagation="transitive",
+        ),
+    )
+    assert transitive_res.affected_tests == frozenset({test_dashboard, test_ticket_consumer})
+
+    # subtype_propagation="transitive" WITH container_modules skips non-directly-edited container.
+    container_guarded = analyze_impact_graph_detailed(
+        changed_files=frozenset({deps_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        di_cfg=DIConfig(
+            enabled=True,
+            adapters=("subtype",),
+            subtype_propagation="transitive",
+            container_modules=("src/pkg/composition/container.py",),
+        ),
+    )
+    assert container_guarded.affected_tests == frozenset({test_dashboard})
+
+    # subtype_propagation="off" never fires subtype edges even on direct impl edit.
+    off_res = analyze_impact_graph_detailed(
+        changed_files=frozenset({jira_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        di_cfg=DIConfig(enabled=True, adapters=("subtype",), subtype_propagation="off"),
+    )
+    assert test_ticket_consumer not in off_res.affected_tests
+
+    # Direct mode + symbol diff: editing UnrelatedHelper.noop (line 8) skips JiraClient->TicketPort.
+    unrelated_cls_edit = analyze_impact_graph_detailed(
+        changed_files=frozenset({jira_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        di_cfg=DIConfig(enabled=True, adapters=("subtype",)),
+        changed_lines={jira_py: frozenset({8})},
+        symbol_level_diff=True,
+    )
+    assert test_ticket_consumer not in unrelated_cls_edit.affected_tests
+
+    # Direct mode + symbol diff: editing JiraClient.fetch (line 4) fires JiraClient->TicketPort.
+    jira_cls_edit = analyze_impact_graph_detailed(
+        changed_files=frozenset({jira_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        di_cfg=DIConfig(enabled=True, adapters=("subtype",)),
+        changed_lines={jira_py: frozenset({4})},
+        symbol_level_diff=True,
+    )
+    assert test_ticket_consumer in jira_cls_edit.affected_tests
+
+
+def test_anti_boomerang_sibling_subtype_pruning_and_di_hub_stats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC 2 & AC 6: JiraClient->TicketPort selects consumers without boomeranging to Linear."""
+    root = tmp_path.resolve()
+    src = root / "src"
+    tests = root / "tests"
+
+    _write(src / "pkg" / "__init__.py", "")
+    _write(src / "pkg" / "tickets" / "__init__.py", "")
+    protocols_py = _write(
+        src / "pkg" / "tickets" / "protocols.py",
+        (
+            "from typing import Protocol\n"
+            "class TicketPort(Protocol):\n"
+            "    def fetch(self) -> str: ...\n"
+        ),
+    )
+    jira_py = _write(
+        src / "pkg" / "tickets" / "jira.py",
+        (
+            "from pkg.tickets.protocols import TicketPort\n"
+            "class JiraClient(TicketPort):\n"
+            "    def fetch(self) -> str:\n"
+            "        return 'jira'\n"
+        ),
+    )
+    linear_py = _write(
+        src / "pkg" / "tickets" / "linear.py",
+        (
+            "from pkg.tickets.protocols import TicketPort\n"
+            "class LinearClient(TicketPort):\n"
+            "    def fetch(self) -> str:\n"
+            "        return 'linear'\n"
+        ),
+    )
+    _write(src / "pkg" / "services" / "__init__.py", "")
+    triage_py = _write(
+        src / "pkg" / "services" / "triage.py",
+        (
+            "from pkg.tickets.protocols import TicketPort\n"
+            "def triage(port: TicketPort) -> str:\n"
+            "    return port.fetch()\n"
+        ),
+    )
+
+    test_consumer = _write(
+        tests / "test_ticket_consumer.py", "from pkg.tickets.protocols import TicketPort\n"
+    )
+    test_triage = _write(tests / "test_triage.py", "from pkg.services.triage import triage\n")
+    test_linear = _write(tests / "test_linear.py", "from pkg.tickets.linear import LinearClient\n")
+
+    parse_counts: Counter[Path] = Counter()
+    real_parse = graph_mod._parse_file
+
+    def _counting_parse(file_path: Path) -> ast.AST | None:
+        parse_counts[file_path.resolve()] += 1
+        return real_parse(file_path)
+
+    monkeypatch.setattr(graph_mod, "_parse_file", _counting_parse)
+
+    # Default prune_sibling_subtypes=True: selects consumer & triage, skips sibling LinearClient.
+    pruned = analyze_impact_graph_detailed(
+        changed_files=frozenset({jira_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        di_cfg=DIConfig(enabled=True, adapters=("subtype",), prune_sibling_subtypes=True),
+        changed_lines={jira_py: frozenset({4})},
+        symbol_level_diff=True,
+    )
+    assert pruned.affected_tests == frozenset({test_consumer, test_triage})
+    assert test_linear not in pruned.affected_tests
+
+    # Verify DI hub appears in top_hubs and traces contain the subtype hop.
+    assert HubStat(node="subtype:pkg.tickets.protocols", count=2, edge_kind="subtype") in (
+        pruned.top_hubs
+    )
+    assert pruned.traces["tests/test_ticket_consumer.py"][0].edge_kind == "subtype"
+
+    # Verify single-pass AST parsing is preserved even with symbol_level_diff + DI enabled.
+    for path in (
+        protocols_py,
+        jira_py,
+        linear_py,
+        triage_py,
+        test_consumer,
+        test_triage,
+        test_linear,
+    ):
+        assert parse_counts[path] == 1
+
+    # Opting out (prune_sibling_subtypes=False) boomerangs into LinearClient.
+    unpruned = analyze_impact_graph_detailed(
+        changed_files=frozenset({jira_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        di_cfg=DIConfig(enabled=True, adapters=("subtype",), prune_sibling_subtypes=False),
+    )
+    assert test_linear in unpruned.affected_tests
+
+    # Directly editing protocols.py too upgrades it out of via_subtype_only -> selects test_linear.
+    both_edited = analyze_impact_graph_detailed(
+        changed_files=frozenset({jira_py, protocols_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        di_cfg=DIConfig(enabled=True, adapters=("subtype",), prune_sibling_subtypes=True),
+    )
+    assert test_linear in both_edited.affected_tests

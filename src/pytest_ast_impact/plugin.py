@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,7 @@ from pytest_ast_impact.config import (
     DIReportSummary,
     ImpactPlan,
     PluginConfig,
+    TraceStep,
     find_fallback_reason,
     load_config,
     load_generated_bindings,
@@ -25,8 +27,13 @@ from pytest_ast_impact.di.diagnostics import (
     find_unmatched_sync_configs,
     format_unmatched_sync_config_notes,
 )
-from pytest_ast_impact.git_diff import GitDiffError, get_changed_files, get_worktree_root
-from pytest_ast_impact.graph import analyze_impact_graph
+from pytest_ast_impact.git_diff import (
+    GitDiffError,
+    get_changed_files,
+    get_changed_lines,
+    get_worktree_root,
+)
+from pytest_ast_impact.graph import analyze_impact_graph_detailed
 
 PLAN_KEY = pytest.StashKey[ImpactPlan]()
 CONFIG_KEY = pytest.StashKey[PluginConfig]()
@@ -130,9 +137,19 @@ def build_impact_plan(
     src_roots = [(worktree_root / r).resolve() for r in plugin_cfg.src_roots]
     test_roots = [(worktree_root / r).resolve() for r in plugin_cfg.test_roots]
 
+    changed_lines: dict[Path, frozenset[int] | None] | None = None
+    if plugin_cfg.symbol_level_diff:
+        try:
+            changed_lines = get_changed_lines(
+                base_ref=effective_base_ref,
+                cwd=worktree_root,
+            )
+        except GitDiffError:
+            changed_lines = None
+
     try:
         generated_bindings, bindings_loaded = load_generated_bindings(worktree_root, plugin_cfg.di)
-        ast_selected, di_summary = analyze_impact_graph(
+        analysis = analyze_impact_graph_detailed(
             changed_files=changed_files,
             worktree_root=worktree_root,
             src_roots=src_roots,
@@ -142,6 +159,9 @@ def build_impact_plan(
             bindings_file_loaded=bindings_loaded,
             strict_init_ancestors=plugin_cfg.strict_init_ancestors,
             test_file_globs=plugin_cfg.test_file_globs,
+            changed_lines=changed_lines,
+            symbol_level_diff=plugin_cfg.symbol_level_diff,
+            boundaries=plugin_cfg.boundaries,
         )
     except (ConfigError, DIAdapterError) as exc:
         plan = ImpactPlan(
@@ -156,7 +176,15 @@ def build_impact_plan(
         return plan, plugin_cfg, True
 
     extra_selected = resolve_extra_deps(changed_files, worktree_root, plugin_cfg)
-    selected = frozenset(ast_selected | extra_selected)
+    selected = frozenset(analysis.affected_tests | extra_selected)
+    traces: dict[str, tuple[TraceStep, ...]] = dict(analysis.traces)
+    for extra_path in sorted(extra_selected, key=lambda p: _relative_posix(p, worktree_root)):
+        test_rel = _relative_posix(extra_path, worktree_root)
+        if test_rel not in traces:
+            traces[test_rel] = (
+                TraceStep(source="extra_deps", target=test_rel, edge_kind="extra_deps"),
+            )
+
     unmatched_sync_configs = find_unmatched_sync_configs(
         changed_files,
         worktree_root,
@@ -173,8 +201,10 @@ def build_impact_plan(
         selected_test_files=selected,
         fallback_reason=None,
         analysis_ms=_elapsed_ms(start),
-        di=di_summary,
+        di=analysis.di_summary,
         unmatched_sync_configs=unmatched_sync_configs,
+        traces=traces,
+        top_hubs=analysis.top_hubs,
     )
     return plan, plugin_cfg, False
 
@@ -200,6 +230,22 @@ def serialize_report(plan: ImpactPlan) -> dict[str, Any]:
             "analysis_ms": plan.analysis_ms,
         },
         "unmatched_sync_configs": list(plan.unmatched_sync_configs),
+        "top_hubs": [
+            {"node": hub.node, "count": hub.count, "edge_kind": hub.edge_kind}
+            for hub in plan.top_hubs
+        ],
+        "traces": {
+            test_rel: [
+                {
+                    "source": step.source,
+                    "target": step.target,
+                    "edge_kind": step.edge_kind,
+                    "detail": step.detail,
+                }
+                for step in steps
+            ]
+            for test_rel, steps in sorted(plan.traces.items())
+        },
     }
     if plan.di is not None:
         payload["di"] = {
@@ -245,6 +291,14 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         action="store_true",
         default=False,
         help="Print a concise terminal summary of selected tests or fallback reasons.",
+    )
+    group.addoption(
+        "--impact-trace",
+        action="store",
+        default=None,
+        help=(
+            "Print the shortest dependency trace explaining why a specific test file was selected."
+        ),
     )
 
 
@@ -313,54 +367,101 @@ def pytest_report_header(config: pytest.Config) -> list[str] | None:
     return [f"ast-impact: full_fallback (reason: {plan.fallback_reason}, base={plan.base_ref})"]
 
 
+def _normalize_trace_target(target: str) -> str:
+    normalized = target.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
+
+
+def _match_trace_targets(
+    traces: Mapping[str, tuple[TraceStep, ...]],
+    target: str,
+) -> list[str]:
+    norm = _normalize_trace_target(target)
+    if norm in traces:
+        return [norm]
+    suffix = f"/{norm}"
+    return sorted(key for key in traces if key == norm or key.endswith(suffix))
+
+
 def pytest_terminal_summary(
     terminalreporter: Any,
     exitstatus: int,
     config: pytest.Config,
 ) -> None:
-    """Print detailed impact explanation when `--impact-explain` is enabled."""
+    """Print detailed impact explanation and/or provenance trace."""
     del exitstatus
-    if not config.getoption("--impact-explain"):
+    explain_enabled = bool(config.getoption("--impact-explain"))
+    trace_target: str | None = config.getoption("--impact-trace")
+    if not explain_enabled and not trace_target:
         return
 
     plan = config.stash.get(PLAN_KEY, None)
     if plan is None or plan.mode == "disabled":
         return
 
-    terminalreporter.section("ast-impact explanation")
-    terminalreporter.write_line(f"mode: {plan.mode}")
-    terminalreporter.write_line(f"base_ref: {plan.base_ref}")
-    if plan.worktree_root is not None:
-        terminalreporter.write_line(f"worktree_root: {plan.worktree_root}")
-    if plan.fallback_reason is not None:
-        terminalreporter.write_line(f"fallback_reason: {plan.fallback_reason}")
+    if explain_enabled:
+        terminalreporter.section("ast-impact explanation")
+        terminalreporter.write_line(f"mode: {plan.mode}")
+        terminalreporter.write_line(f"base_ref: {plan.base_ref}")
+        if plan.worktree_root is not None:
+            terminalreporter.write_line(f"worktree_root: {plan.worktree_root}")
+        if plan.fallback_reason is not None:
+            terminalreporter.write_line(f"fallback_reason: {plan.fallback_reason}")
 
-    if plan.di is not None:
-        terminalreporter.write_line(f"di_enabled: {plan.di.enabled}")
-        if plan.di.enabled:
-            adapters_str = ", ".join(plan.di.adapters) or "(none)"
-            terminalreporter.write_line(f"di_adapters: {adapters_str}")
-            terminalreporter.write_line(f"di_bindings_file_loaded: {plan.di.bindings_file_loaded}")
-        if plan.di.traversed_edges:
-            terminalreporter.write_line(f"di_edges_used ({len(plan.di.traversed_edges)}):")
-            for edge_str in plan.di.traversed_edges:
-                terminalreporter.write_line(f"  - {edge_str}")
+        if plan.di is not None:
+            terminalreporter.write_line(f"di_enabled: {plan.di.enabled}")
+            if plan.di.enabled:
+                adapters_str = ", ".join(plan.di.adapters) or "(none)"
+                terminalreporter.write_line(f"di_adapters: {adapters_str}")
+                terminalreporter.write_line(
+                    f"di_bindings_file_loaded: {plan.di.bindings_file_loaded}"
+                )
+            if plan.di.traversed_edges:
+                terminalreporter.write_line(f"di_edges_used ({len(plan.di.traversed_edges)}):")
+                for edge_str in plan.di.traversed_edges:
+                    terminalreporter.write_line(f"  - {edge_str}")
 
-    changed = sorted(_relative_posix(p, plan.worktree_root) for p in plan.changed_files)
-    terminalreporter.write_line(f"changed_files ({len(changed)}):")
-    for rel in changed:
-        terminalreporter.write_line(f"  - {rel}")
-
-    if plan.selected_test_files is not None:
-        selected = sorted(_relative_posix(p, plan.worktree_root) for p in plan.selected_test_files)
-        terminalreporter.write_line(f"selected_test_files ({len(selected)}):")
-        for rel in selected:
+        changed = sorted(_relative_posix(p, plan.worktree_root) for p in plan.changed_files)
+        terminalreporter.write_line(f"changed_files ({len(changed)}):")
+        for rel in changed:
             terminalreporter.write_line(f"  - {rel}")
 
-    if plan.unmatched_sync_configs:
-        terminalreporter.write_line("diagnostics:")
-        for note in format_unmatched_sync_config_notes(plan.unmatched_sync_configs):
-            terminalreporter.write_line(f"  - {note}")
+        if plan.selected_test_files is not None:
+            selected = sorted(
+                _relative_posix(p, plan.worktree_root) for p in plan.selected_test_files
+            )
+            terminalreporter.write_line(f"selected_test_files ({len(selected)}):")
+            for rel in selected:
+                terminalreporter.write_line(f"  - {rel}")
+
+        if plan.top_hubs:
+            terminalreporter.write_line("top_fanout_hubs:")
+            for hub in plan.top_hubs:
+                terminalreporter.write_line(f"  - {hub.node} (+{hub.count} tests)")
+
+        if plan.unmatched_sync_configs:
+            terminalreporter.write_line("diagnostics:")
+            for note in format_unmatched_sync_config_notes(plan.unmatched_sync_configs):
+                terminalreporter.write_line(f"  - {note}")
+
+    if trace_target:
+        terminalreporter.section("ast-impact trace")
+        matched = _match_trace_targets(plan.traces, trace_target)
+        if not matched:
+            terminalreporter.write_line(f"{trace_target}: not selected")
+            return
+        for test_rel in matched:
+            terminalreporter.write_line(f"{test_rel}:")
+            steps = plan.traces[test_rel]
+            if steps:
+                terminalreporter.write_line(f"  {steps[0].source}")
+                for step in steps:
+                    detail = f" ({step.detail})" if step.detail else ""
+                    terminalreporter.write_line(
+                        f"    --[{step.edge_kind}]--> {step.target}{detail}"
+                    )
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
