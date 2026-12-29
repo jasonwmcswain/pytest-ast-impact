@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from pytest_ast_impact.di.base import GeneratedBindings
+
 SelectionMode = Literal["disabled", "filtered", "full_fallback"]
 
 DEFAULT_BASE_REF = "origin/main"
@@ -22,6 +24,28 @@ DEFAULT_GLOBAL_INVALIDATORS: tuple[str, ...] = (
     "uv.lock",
     "conftest.py",
 )
+DEFAULT_IGNORED_BASES: tuple[str, ...] = (
+    "object",
+    "abc.ABC",
+    "typing.Protocol",
+    "typing.Generic",
+    "enum.Enum",
+    "builtins.Exception",
+    "pydantic.BaseModel",
+)
+DEFAULT_SYNC_CONFIG_GLOBS: tuple[str, ...] = (
+    "config/**/*.toml",
+    "config/**/*.json",
+    "config/**/*.yaml",
+    "config/**/*.yml",
+    "config/**/*.ini",
+)
+DEFAULT_SYNC_SCANNERS: tuple[str, ...] = (
+    "string_refs",
+    "entry_points",
+    "config_files",
+)
+DEFAULT_BINDINGS_FILE = ".ast-impact-bindings.toml"
 
 PRUNED_DIRS: frozenset[str] = frozenset(
     {
@@ -62,6 +86,38 @@ class ConfigError(ValueError):
 
 
 @dataclass(frozen=True)
+class DIConfig:
+    """Configuration for `[tool.pytest_ast_impact.di]`."""
+
+    enabled: bool = True
+    adapters: tuple[str, ...] = ("auto",)
+    ignored_bases: tuple[str, ...] = DEFAULT_IGNORED_BASES
+    extra_ignored_bases: tuple[str, ...] = ()
+    container_modules: tuple[str, ...] = ()
+    max_fanout_warn: int = 50
+    bindings_file: str = DEFAULT_BINDINGS_FILE
+    sync_config_globs: tuple[str, ...] = DEFAULT_SYNC_CONFIG_GLOBS
+    sync_scanners: tuple[str, ...] = DEFAULT_SYNC_SCANNERS
+
+    @property
+    def effective_ignored_bases(self) -> frozenset[str]:
+        """Return the combined set of ignored base class identifiers."""
+        return frozenset(self.ignored_bases) | frozenset(self.extra_ignored_bases)
+
+
+@dataclass(frozen=True)
+class DIReportSummary:
+    """Summary of DI adapter activity for explain and JSON report output."""
+
+    enabled: bool
+    adapters: tuple[str, ...]
+    bindings_file_loaded: bool
+    edges_indexed: int
+    edges_traversed: int
+    traversed_edges: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class PluginConfig:
     """Configuration for `pytest-ast-impact` loaded from `pyproject.toml`."""
 
@@ -72,6 +128,7 @@ class PluginConfig:
     fallback_globs: tuple[str, ...] = ()
     extra_deps: dict[str, tuple[str, ...]] = field(default_factory=dict)
     empty_exit_zero: bool = True
+    di: DIConfig = field(default_factory=DIConfig)
 
 
 @dataclass(frozen=True)
@@ -85,6 +142,7 @@ class ImpactPlan:
     selected_test_files: frozenset[Path] | None = None
     fallback_reason: str | None = None
     analysis_ms: int = 0
+    di: DIReportSummary | None = None
 
 
 def _parse_str_tuple(raw: Any, key: str) -> tuple[str, ...]:
@@ -107,6 +165,120 @@ def _parse_extra_deps(raw: Any) -> dict[str, tuple[str, ...]]:
         else:
             raise ConfigError(f"Expected string or list of strings for extra_deps['{src_glob}'].")
     return parsed
+
+
+def _parse_di_config(raw: Any) -> DIConfig:
+    if not isinstance(raw, dict):
+        raise ConfigError("Expected table for 'di' in [tool.pytest_ast_impact].")
+
+    enabled = raw.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ConfigError("Expected boolean for 'enabled' in [tool.pytest_ast_impact.di].")
+
+    adapters = _parse_str_tuple(raw["adapters"], "di.adapters") if "adapters" in raw else ("auto",)
+    ignored_bases = (
+        _parse_str_tuple(raw["ignored_bases"], "di.ignored_bases")
+        if "ignored_bases" in raw
+        else DEFAULT_IGNORED_BASES
+    )
+    extra_ignored_bases = (
+        _parse_str_tuple(raw["extra_ignored_bases"], "di.extra_ignored_bases")
+        if "extra_ignored_bases" in raw
+        else ()
+    )
+    container_modules = (
+        _parse_str_tuple(raw["container_modules"], "di.container_modules")
+        if "container_modules" in raw
+        else ()
+    )
+
+    max_fanout_warn = raw.get("max_fanout_warn", 50)
+    if (
+        isinstance(max_fanout_warn, bool)
+        or not isinstance(max_fanout_warn, int)
+        or max_fanout_warn < 0
+    ):
+        raise ConfigError(
+            "Expected non-negative integer for 'max_fanout_warn' in [tool.pytest_ast_impact.di]."
+        )
+
+    bindings_file = raw.get("bindings_file", DEFAULT_BINDINGS_FILE)
+    if not isinstance(bindings_file, str):
+        raise ConfigError("Expected string for 'bindings_file' in [tool.pytest_ast_impact.di].")
+
+    sync_config_globs = (
+        _parse_str_tuple(raw["sync_config_globs"], "di.sync_config_globs")
+        if "sync_config_globs" in raw
+        else DEFAULT_SYNC_CONFIG_GLOBS
+    )
+    sync_scanners = (
+        _parse_str_tuple(raw["sync_scanners"], "di.sync_scanners")
+        if "sync_scanners" in raw
+        else DEFAULT_SYNC_SCANNERS
+    )
+
+    return DIConfig(
+        enabled=enabled,
+        adapters=adapters,
+        ignored_bases=ignored_bases,
+        extra_ignored_bases=extra_ignored_bases,
+        container_modules=container_modules,
+        max_fanout_warn=max_fanout_warn,
+        bindings_file=bindings_file,
+        sync_config_globs=sync_config_globs,
+        sync_scanners=sync_scanners,
+    )
+
+
+def _parse_bindings_mapping(raw: Any, section_name: str) -> dict[str, tuple[str, ...]]:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"Expected table for '[{section_name}]' in bindings file.")
+    parsed: dict[str, tuple[str, ...]] = {}
+    for key, targets in raw.items():
+        if not isinstance(key, str):
+            raise ConfigError(f"Keys in '[{section_name}]' must be strings.")
+        if not isinstance(targets, list) or not all(isinstance(t, str) for t in targets):
+            raise ConfigError(
+                f"Expected list of strings for {section_name}['{key}'] in bindings file."
+            )
+        parsed[key] = tuple(targets)
+    return parsed
+
+
+def load_generated_bindings(
+    worktree_root: Path,
+    cfg: DIConfig,
+) -> tuple[GeneratedBindings, bool]:
+    """Load Layer 2 `.ast-impact-bindings.toml` when DI and bindings_file are enabled."""
+    if not cfg.enabled or not cfg.bindings_file.strip():
+        return (GeneratedBindings(), False)
+
+    bindings_path = worktree_root / cfg.bindings_file
+    if not bindings_path.is_file():
+        return (GeneratedBindings(), False)
+
+    try:
+        data = tomllib.loads(bindings_path.read_text(encoding="utf-8"))
+    except (tomllib.TOMLDecodeError, OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"Failed to parse bindings file '{cfg.bindings_file}': {exc}") from exc
+
+    schema_version = data.get("schema_version")
+    if isinstance(schema_version, bool) or schema_version != 1:
+        raise ConfigError(
+            f"Unsupported or missing 'schema_version' in '{cfg.bindings_file}': "
+            f"expected 1, got {schema_version!r}."
+        )
+
+    module_bindings = (
+        _parse_bindings_mapping(data["module_bindings"], "module_bindings")
+        if "module_bindings" in data
+        else {}
+    )
+    file_deps = (
+        _parse_bindings_mapping(data["file_deps"], "file_deps") if "file_deps" in data else {}
+    )
+
+    return (GeneratedBindings(module_bindings=module_bindings, file_deps=file_deps), True)
 
 
 def load_config(worktree_root: Path) -> PluginConfig:
@@ -159,6 +331,7 @@ def load_config(worktree_root: Path) -> PluginConfig:
         else ()
     )
     extra_deps = _parse_extra_deps(section["extra_deps"]) if "extra_deps" in section else {}
+    di = _parse_di_config(section["di"]) if "di" in section else DIConfig()
 
     return PluginConfig(
         base_ref=base_ref,
@@ -168,6 +341,7 @@ def load_config(worktree_root: Path) -> PluginConfig:
         fallback_globs=fallback_globs,
         extra_deps=extra_deps,
         empty_exit_zero=empty_exit_zero,
+        di=di,
     )
 
 
