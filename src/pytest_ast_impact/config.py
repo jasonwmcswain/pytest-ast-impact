@@ -9,9 +9,10 @@ import tomllib
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from pytest_ast_impact.di.base import GeneratedBindings
+if TYPE_CHECKING:
+    from pytest_ast_impact.di.base import GeneratedBindings
 
 SelectionMode = Literal["disabled", "filtered", "full_fallback"]
 
@@ -250,6 +251,8 @@ def load_generated_bindings(
     cfg: DIConfig,
 ) -> tuple[GeneratedBindings, bool]:
     """Load Layer 2 `.ast-impact-bindings.toml` when DI and bindings_file are enabled."""
+    from pytest_ast_impact.di.base import GeneratedBindings
+
     if not cfg.enabled or not cfg.bindings_file.strip():
         return (GeneratedBindings(), False)
 
