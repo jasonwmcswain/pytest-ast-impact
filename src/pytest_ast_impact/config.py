@@ -6,7 +6,7 @@ import functools
 import os
 import re
 import tomllib
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from pytest_ast_impact.di.base import GeneratedBindings
 
 SelectionMode = Literal["disabled", "filtered", "full_fallback"]
+SubtypePropagation = Literal["direct", "transitive", "off"]
 
 DEFAULT_BASE_REF = "origin/main"
 DEFAULT_SRC_ROOTS: tuple[str, ...] = ("src",)
@@ -100,11 +101,21 @@ class DIConfig:
     bindings_file: str = DEFAULT_BINDINGS_FILE
     sync_config_globs: tuple[str, ...] = DEFAULT_SYNC_CONFIG_GLOBS
     sync_scanners: tuple[str, ...] = DEFAULT_SYNC_SCANNERS
+    subtype_propagation: SubtypePropagation = "direct"
+    prune_sibling_subtypes: bool = True
 
     @property
     def effective_ignored_bases(self) -> frozenset[str]:
         """Return the combined set of ignored base class identifiers."""
         return frozenset(self.ignored_bases) | frozenset(self.extra_ignored_bases)
+
+
+@dataclass(frozen=True)
+class BoundariesConfig:
+    """Configuration for `[tool.pytest_ast_impact.boundaries]`."""
+
+    stop_traversal_globs: tuple[str, ...] = ()
+    ignore_lazy_imports_in: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -120,6 +131,25 @@ class DIReportSummary:
 
 
 @dataclass(frozen=True)
+class TraceStep:
+    """Single directed dependency hop in a test selection provenance trace."""
+
+    source: str
+    target: str
+    edge_kind: str
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class HubStat:
+    """Fan-out statistic for a module or DI edge appearing in selected test traces."""
+
+    node: str
+    count: int
+    edge_kind: str = ""
+
+
+@dataclass(frozen=True)
 class PluginConfig:
     """Configuration for `pytest-ast-impact` loaded from `pyproject.toml`."""
 
@@ -132,7 +162,9 @@ class PluginConfig:
     empty_exit_zero: bool = True
     strict_init_ancestors: bool = False
     test_file_globs: tuple[str, ...] = DEFAULT_TEST_FILE_GLOBS
+    symbol_level_diff: bool = True
     di: DIConfig = field(default_factory=DIConfig)
+    boundaries: BoundariesConfig = field(default_factory=BoundariesConfig)
 
 
 @dataclass(frozen=True)
@@ -148,6 +180,8 @@ class ImpactPlan:
     analysis_ms: int = 0
     di: DIReportSummary | None = None
     unmatched_sync_configs: tuple[str, ...] = ()
+    traces: Mapping[str, tuple[TraceStep, ...]] = field(default_factory=dict)
+    top_hubs: tuple[HubStat, ...] = ()
 
 
 def _parse_str_tuple(raw: Any, key: str) -> tuple[str, ...]:
@@ -170,6 +204,19 @@ def _parse_extra_deps(raw: Any) -> dict[str, tuple[str, ...]]:
         else:
             raise ConfigError(f"Expected string or list of strings for extra_deps['{src_glob}'].")
     return parsed
+
+
+def _parse_subtype_propagation(raw: Any) -> SubtypePropagation:
+    if raw == "direct":
+        return "direct"
+    if raw == "transitive":
+        return "transitive"
+    if raw == "off":
+        return "off"
+    raise ConfigError(
+        "Expected 'direct', 'transitive', or 'off' for 'subtype_propagation' "
+        "in [tool.pytest_ast_impact.di]."
+    )
 
 
 def _parse_di_config(raw: Any) -> DIConfig:
@@ -221,6 +268,12 @@ def _parse_di_config(raw: Any) -> DIConfig:
         if "sync_scanners" in raw
         else DEFAULT_SYNC_SCANNERS
     )
+    subtype_propagation = _parse_subtype_propagation(raw.get("subtype_propagation", "direct"))
+    prune_sibling_subtypes = raw.get("prune_sibling_subtypes", True)
+    if not isinstance(prune_sibling_subtypes, bool):
+        raise ConfigError(
+            "Expected boolean for 'prune_sibling_subtypes' in [tool.pytest_ast_impact.di]."
+        )
 
     return DIConfig(
         enabled=enabled,
@@ -232,6 +285,28 @@ def _parse_di_config(raw: Any) -> DIConfig:
         bindings_file=bindings_file,
         sync_config_globs=sync_config_globs,
         sync_scanners=sync_scanners,
+        subtype_propagation=subtype_propagation,
+        prune_sibling_subtypes=prune_sibling_subtypes,
+    )
+
+
+def _parse_boundaries_config(raw: Any) -> BoundariesConfig:
+    if not isinstance(raw, dict):
+        raise ConfigError("Expected table for 'boundaries' in [tool.pytest_ast_impact].")
+
+    stop_traversal_globs = (
+        _parse_str_tuple(raw["stop_traversal_globs"], "boundaries.stop_traversal_globs")
+        if "stop_traversal_globs" in raw
+        else ()
+    )
+    ignore_lazy_imports_in = (
+        _parse_str_tuple(raw["ignore_lazy_imports_in"], "boundaries.ignore_lazy_imports_in")
+        if "ignore_lazy_imports_in" in raw
+        else ()
+    )
+    return BoundariesConfig(
+        stop_traversal_globs=stop_traversal_globs,
+        ignore_lazy_imports_in=ignore_lazy_imports_in,
     )
 
 
@@ -323,6 +398,10 @@ def load_config(worktree_root: Path) -> PluginConfig:
             "Expected boolean for 'strict_init_ancestors' in [tool.pytest_ast_impact]."
         )
 
+    symbol_level_diff = section.get("symbol_level_diff", True)
+    if not isinstance(symbol_level_diff, bool):
+        raise ConfigError("Expected boolean for 'symbol_level_diff' in [tool.pytest_ast_impact].")
+
     src_roots = (
         _parse_str_tuple(section["src_roots"], "src_roots")
         if "src_roots" in section
@@ -350,6 +429,11 @@ def load_config(worktree_root: Path) -> PluginConfig:
     )
     extra_deps = _parse_extra_deps(section["extra_deps"]) if "extra_deps" in section else {}
     di = _parse_di_config(section["di"]) if "di" in section else DIConfig()
+    boundaries = (
+        _parse_boundaries_config(section["boundaries"])
+        if "boundaries" in section
+        else BoundariesConfig()
+    )
 
     return PluginConfig(
         base_ref=base_ref,
@@ -361,7 +445,9 @@ def load_config(worktree_root: Path) -> PluginConfig:
         empty_exit_zero=empty_exit_zero,
         strict_init_ancestors=strict_init_ancestors,
         test_file_globs=test_file_globs,
+        symbol_level_diff=symbol_level_diff,
         di=di,
+        boundaries=boundaries,
     )
 
 

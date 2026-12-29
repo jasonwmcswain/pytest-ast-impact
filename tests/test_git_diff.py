@@ -5,7 +5,13 @@ from pathlib import Path
 
 import pytest
 
-from pytest_ast_impact.git_diff import GitDiffError, get_changed_files, get_worktree_root
+from pytest_ast_impact.git_diff import (
+    GitDiffError,
+    get_changed_files,
+    get_changed_lines,
+    get_worktree_root,
+    parse_unified_diff_hunks,
+)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -152,3 +158,191 @@ def test_renamed_file_includes_both_old_and_new_paths(tmp_path: Path) -> None:
     assert (repo / "src" / "pkg" / "a_renamed.py").resolve() in changed
     assert (repo / "src" / "pkg" / "b.py").resolve(strict=False) in changed
     assert (repo / "src" / "pkg" / "b_renamed.py").resolve() in changed
+
+
+# --- parse_unified_diff_hunks tests ---
+
+
+def test_parse_unified_diff_single_line_edit() -> None:
+    diff = (
+        "diff --git a/src/pkg/a.py b/src/pkg/a.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/src/pkg/a.py\n"
+        "+++ b/src/pkg/a.py\n"
+        "@@ -5 +5 @@ def foo():\n"
+        "-    return 1\n"
+        "+    return 2\n"
+    )
+    assert parse_unified_diff_hunks(diff) == {"src/pkg/a.py": frozenset({5})}
+
+
+def test_parse_unified_diff_multi_line_hunk() -> None:
+    diff = (
+        "diff --git a/src/pkg/a.py b/src/pkg/a.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/src/pkg/a.py\n"
+        "+++ b/src/pkg/a.py\n"
+        "@@ -10,2 +10,3 @@ def foo():\n"
+        "-    x = 1\n"
+        "-    return x\n"
+        "+    x = 1\n"
+        "+    y = 2\n"
+        "+    return x + y\n"
+        "@@ -25 +26,2 @@ def bar():\n"
+        "-    pass\n"
+        "+    z = 3\n"
+        "+    return z\n"
+    )
+    assert parse_unified_diff_hunks(diff) == {
+        "src/pkg/a.py": frozenset({10, 11, 12, 26, 27}),
+    }
+
+
+def test_parse_unified_diff_pure_deletion() -> None:
+    diff = (
+        "diff --git a/src/pkg/a.py b/src/pkg/a.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/src/pkg/a.py\n"
+        "+++ b/src/pkg/a.py\n"
+        "@@ -11,2 +10,0 @@ def foo():\n"
+        "-    unused = 1\n"
+        "-    unused2 = 2\n"
+        "@@ -1,2 +0,0 @@\n"
+        "-# header 1\n"
+        "-# header 2\n"
+    )
+    assert parse_unified_diff_hunks(diff) == {
+        "src/pkg/a.py": frozenset({10, 1}),
+    }
+
+
+def test_parse_unified_diff_added_deleted_and_binary_files() -> None:
+    diff = (
+        "diff --git a/src/pkg/new.py b/src/pkg/new.py\n"
+        "new file mode 100644\n"
+        "index 0000000..1111111\n"
+        "--- /dev/null\n"
+        "+++ b/src/pkg/new.py\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+def added():\n"
+        "+    return 1\n"
+        "diff --git a/src/pkg/old.py b/src/pkg/old.py\n"
+        "deleted file mode 100644\n"
+        "index 1111111..0000000\n"
+        "--- a/src/pkg/old.py\n"
+        "+++ /dev/null\n"
+        "@@ -1,2 +0,0 @@\n"
+        "-def removed():\n"
+        "-    return 1\n"
+        "diff --git a/src/pkg/bin.py b/src/pkg/bin.py\n"
+        "index 1111111..2222222 100644\n"
+        "Binary files a/src/pkg/bin.py and b/src/pkg/bin.py differ\n"
+    )
+    assert parse_unified_diff_hunks(diff) == {
+        "src/pkg/new.py": None,
+        "src/pkg/old.py": None,
+        "src/pkg/bin.py": None,
+    }
+
+
+def test_parse_unified_diff_multiple_files_quoted_and_hunk_content_markers() -> None:
+    diff = (
+        'diff --git "a/src/pkg/my \\"quoted\\" file.py" "b/src/pkg/my \\"quoted\\" file.py"\n'
+        "index 1111111..2222222 100644\n"
+        '--- "a/src/pkg/my \\"quoted\\" file.py"\n'
+        '+++ "b/src/pkg/my \\"quoted\\" file.py"\n'
+        "@@ -2 +2 @@\n"
+        "--- not a header\n"
+        "+++ also not a header\n"
+        "diff --git a/src/pkg/caf\\303\\251.py b/src/pkg/caf\\303\\251.py\n"
+        "index 1111111..2222222 100644\n"
+        '--- "a/src/pkg/caf\\303\\251.py"\n'
+        '+++ "b/src/pkg/caf\\303\\251.py"\n'
+        "@@ -4,0 +5,2 @@\n"
+        "+x = 1\n"
+        "+y = 2\n"
+    )
+    assert parse_unified_diff_hunks(diff) == {
+        'src/pkg/my "quoted" file.py': frozenset({2}),
+        "src/pkg/café.py": frozenset({5, 6}),
+    }
+
+
+def test_parse_unified_diff_empty_input() -> None:
+    assert parse_unified_diff_hunks("") == {}
+
+
+# --- get_changed_lines tests ---
+
+
+def test_get_changed_lines_committed_and_unstaged_edits_in_worktree(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "main-repo")
+    (repo / "src" / "pkg" / "a.py").write_text(
+        "def f1():\n    return 1\n\ndef f2():\n    return 2\n",
+        encoding="utf-8",
+    )
+    _git(repo, "commit", "-am", "add f1 and f2")
+
+    worktree = (tmp_path / "agent-worktree").resolve()
+    _git(repo, "worktree", "add", "-b", "agent-branch", str(worktree))
+
+    # Upstream commit on main after branch point should be ignored
+    (repo / "src" / "pkg" / "b.py").write_text("VALUE = 999\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "upstream main edit")
+
+    # Committed edit in worktree: insert 2 extra lines inside f1 (shifts f2 down by 2)
+    (worktree / "src" / "pkg" / "a.py").write_text(
+        "def f1():\n    x = 10\n    y = 20\n    return x + y\n\ndef f2():\n    return 2\n",
+        encoding="utf-8",
+    )
+    _git(worktree, "commit", "-am", "committed edit to f1")
+
+    # Unstaged edit in worktree: modify return line of f2 (which is now line 7 on disk!)
+    (worktree / "src" / "pkg" / "a.py").write_text(
+        "def f1():\n    x = 10\n    y = 20\n    return x + y\n\ndef f2():\n    return 200\n",
+        encoding="utf-8",
+    )
+
+    changed_lines = get_changed_lines(base_ref="main", cwd=worktree / "src")
+    a_path = (worktree / "src" / "pkg" / "a.py").resolve()
+    assert set(changed_lines.keys()) == {a_path}
+    # Lines 2, 3, 4 are changed in f1, and line 7 is changed in f2
+    assert changed_lines[a_path] == frozenset({2, 3, 4, 7})
+
+
+def test_get_changed_lines_untracked_deleted_and_pure_deletion(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    (repo / "src" / "pkg" / "a.py").write_text(
+        "def f():\n    a = 1\n    b = 2\n    return a\n",
+        encoding="utf-8",
+    )
+    _git(repo, "commit", "-am", "add f")
+
+    # Pure deletion inside f(): remove line 3 (`    b = 2`)
+    (repo / "src" / "pkg" / "a.py").write_text(
+        "def f():\n    a = 1\n    return a\n",
+        encoding="utf-8",
+    )
+
+    # Deleted .py file
+    (repo / "src" / "pkg" / "b.py").unlink()
+
+    # Untracked new .py file and untracked non-.py file
+    untracked_py = repo / "src" / "pkg" / "untracked.py"
+    untracked_py.write_text("X = 1\n", encoding="utf-8")
+    (repo / "README.txt").write_text("ignored non-py\n", encoding="utf-8")
+
+    changed_lines = get_changed_lines(base_ref="main", cwd=repo)
+    a_path = (repo / "src" / "pkg" / "a.py").resolve()
+    b_path = (repo / "src" / "pkg" / "b.py").resolve(strict=False)
+    assert changed_lines == {
+        a_path: frozenset({2}),
+        b_path: None,
+        untracked_py.resolve(): None,
+    }
+
+
+def test_get_changed_lines_raises_on_invalid_ref(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    with pytest.raises(GitDiffError, match="nonexistent-ref"):
+        get_changed_lines(base_ref="nonexistent-ref", cwd=repo)
