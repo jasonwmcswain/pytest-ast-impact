@@ -1,0 +1,321 @@
+"""Pytest plugin hooks, CLI options, terminal explanation, and JSON report output."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from pytest_ast_impact.config import (
+    DEFAULT_BASE_REF,
+    ConfigError,
+    ImpactPlan,
+    PluginConfig,
+    find_fallback_reason,
+    load_config,
+    resolve_extra_deps,
+)
+from pytest_ast_impact.git_diff import GitDiffError, get_changed_files, get_worktree_root
+from pytest_ast_impact.graph import find_affected_test_files
+
+PLAN_KEY = pytest.StashKey[ImpactPlan]()
+CONFIG_KEY = pytest.StashKey[PluginConfig]()
+COLLECTED_BEFORE_DESELECTION_KEY = pytest.StashKey[bool]()
+
+
+def _elapsed_ms(start: float) -> int:
+    return max(0, int((time.perf_counter() - start) * 1000))
+
+
+def _relative_posix(path: Path, root: Path | None) -> str:
+    if root is not None:
+        try:
+            return path.relative_to(root).as_posix()
+        except ValueError:
+            pass
+    return path.as_posix()
+
+
+def build_impact_plan(
+    cwd: Path,
+    base_ref_override: str | None = None,
+) -> tuple[ImpactPlan, PluginConfig, bool]:
+    """Compute `(ImpactPlan, PluginConfig, is_error_fallback)` for the target directory."""
+    start = time.perf_counter()
+    fallback_base = base_ref_override or DEFAULT_BASE_REF
+
+    try:
+        worktree_root = get_worktree_root(cwd=cwd)
+    except GitDiffError as exc:
+        plan = ImpactPlan(
+            mode="full_fallback",
+            base_ref=fallback_base,
+            worktree_root=None,
+            fallback_reason=str(exc),
+            analysis_ms=_elapsed_ms(start),
+        )
+        return plan, PluginConfig(), True
+
+    try:
+        plugin_cfg = load_config(worktree_root)
+    except ConfigError as exc:
+        plan = ImpactPlan(
+            mode="full_fallback",
+            base_ref=fallback_base,
+            worktree_root=worktree_root,
+            fallback_reason=str(exc),
+            analysis_ms=_elapsed_ms(start),
+        )
+        return plan, PluginConfig(), True
+
+    effective_base_ref = base_ref_override or plugin_cfg.base_ref
+
+    try:
+        worktree_root, changed_files = get_changed_files(
+            base_ref=effective_base_ref,
+            cwd=worktree_root,
+        )
+    except GitDiffError as exc:
+        plan = ImpactPlan(
+            mode="full_fallback",
+            base_ref=effective_base_ref,
+            worktree_root=worktree_root,
+            fallback_reason=str(exc),
+            analysis_ms=_elapsed_ms(start),
+        )
+        return plan, plugin_cfg, True
+
+    fallback_reason = find_fallback_reason(changed_files, worktree_root, plugin_cfg)
+    if fallback_reason is not None:
+        plan = ImpactPlan(
+            mode="full_fallback",
+            base_ref=effective_base_ref,
+            worktree_root=worktree_root,
+            changed_files=changed_files,
+            selected_test_files=None,
+            fallback_reason=fallback_reason,
+            analysis_ms=_elapsed_ms(start),
+        )
+        return plan, plugin_cfg, False
+
+    if not changed_files:
+        plan = ImpactPlan(
+            mode="filtered",
+            base_ref=effective_base_ref,
+            worktree_root=worktree_root,
+            changed_files=frozenset(),
+            selected_test_files=frozenset(),
+            fallback_reason=None,
+            analysis_ms=_elapsed_ms(start),
+        )
+        return plan, plugin_cfg, False
+
+    src_roots = [(worktree_root / r).resolve() for r in plugin_cfg.src_roots]
+    test_roots = [(worktree_root / r).resolve() for r in plugin_cfg.test_roots]
+
+    ast_selected = find_affected_test_files(
+        changed_files=changed_files,
+        worktree_root=worktree_root,
+        src_roots=src_roots,
+        test_roots=test_roots,
+    )
+    extra_selected = resolve_extra_deps(changed_files, worktree_root, plugin_cfg)
+    selected = frozenset(ast_selected | extra_selected)
+
+    plan = ImpactPlan(
+        mode="filtered",
+        base_ref=effective_base_ref,
+        worktree_root=worktree_root,
+        changed_files=changed_files,
+        selected_test_files=selected,
+        fallback_reason=None,
+        analysis_ms=_elapsed_ms(start),
+    )
+    return plan, plugin_cfg, False
+
+
+def serialize_report(plan: ImpactPlan) -> dict[str, Any]:
+    """Serialize an `ImpactPlan` into the documented JSON report schema."""
+    changed_list = sorted(_relative_posix(p, plan.worktree_root) for p in plan.changed_files)
+    selected_list = (
+        sorted(_relative_posix(p, plan.worktree_root) for p in plan.selected_test_files)
+        if plan.selected_test_files is not None
+        else None
+    )
+    return {
+        "mode": plan.mode,
+        "base_ref": plan.base_ref,
+        "worktree_root": str(plan.worktree_root) if plan.worktree_root is not None else None,
+        "fallback_reason": plan.fallback_reason,
+        "changed_files": changed_list,
+        "selected_test_files": selected_list,
+        "stats": {
+            "changed_count": len(changed_list),
+            "selected_file_count": len(selected_list) if selected_list is not None else None,
+            "analysis_ms": plan.analysis_ms,
+        },
+    }
+
+
+def _store_state(config: pytest.Config, plan: ImpactPlan, plugin_cfg: PluginConfig) -> None:
+    config.stash[PLAN_KEY] = plan
+    config.stash[CONFIG_KEY] = plugin_cfg
+    config_any: Any = config
+    config_any._ast_impact_plan = plan
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    """Register CLI flags for `pytest-ast-impact`."""
+    group = parser.getgroup("ast-impact", "AST-based regression test selection")
+    group.addoption(
+        "--impacted-only",
+        action="store_true",
+        default=False,
+        help="Collect and run only tests impacted by changes in this git worktree.",
+    )
+    group.addoption(
+        "--impact-base-ref",
+        action="store",
+        default=None,
+        help="Git ref to compute git merge-base against (default: config base_ref or origin/main).",
+    )
+    group.addoption(
+        "--impact-report",
+        action="store",
+        default=None,
+        help="Write a JSON summary of changed files, selected tests, and fallback reasons.",
+    )
+    group.addoption(
+        "--impact-explain",
+        action="store_true",
+        default=False,
+        help="Print a concise terminal summary of selected tests or fallback reasons.",
+    )
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Compute and stash the `ImpactPlan` once before test collection begins."""
+    base_ref_override: str | None = config.getoption("--impact-base-ref")
+    if not config.getoption("--impacted-only"):
+        disabled_plan = ImpactPlan(
+            mode="disabled",
+            base_ref=base_ref_override or DEFAULT_BASE_REF,
+        )
+        _store_state(config, disabled_plan, PluginConfig())
+        return
+
+    plan, plugin_cfg, is_error_fallback = build_impact_plan(
+        cwd=Path(config.rootpath),
+        base_ref_override=base_ref_override,
+    )
+    _store_state(config, plan, plugin_cfg)
+
+    if is_error_fallback and plan.fallback_reason:
+        config.issue_config_time_warning(
+            UserWarning(f"pytest-ast-impact falling back to full suite: {plan.fallback_reason}"),
+            stacklevel=2,
+        )
+
+
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
+    """Skip unaffected `.py` test files before pytest parses or imports them."""
+    plan = config.stash.get(PLAN_KEY, None)
+    if plan is None or plan.mode != "filtered" or plan.selected_test_files is None:
+        return None
+
+    if collection_path.is_dir() or collection_path.name in {"conftest.py", "__init__.py"}:
+        return None
+
+    if (
+        collection_path.suffix == ".py"
+        and collection_path.resolve() not in plan.selected_test_files
+    ):
+        return True
+
+    return None
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Record whether any tests were collected before `-k`/`-m` deselection."""
+    config.stash[COLLECTED_BEFORE_DESELECTION_KEY] = bool(items)
+
+
+def pytest_report_header(config: pytest.Config) -> list[str] | None:
+    """Emit a concise status line in the pytest header when filtering is active."""
+    plan = config.stash.get(PLAN_KEY, None)
+    if plan is None or plan.mode == "disabled":
+        return None
+
+    if plan.mode == "filtered":
+        selected_count = len(plan.selected_test_files or ())
+        changed_count = len(plan.changed_files)
+        return [
+            f"ast-impact: filtered ({selected_count} test files from {changed_count} "
+            f"changed files, base={plan.base_ref}, {plan.analysis_ms}ms)"
+        ]
+
+    return [f"ast-impact: full_fallback (reason: {plan.fallback_reason}, base={plan.base_ref})"]
+
+
+def pytest_terminal_summary(
+    terminalreporter: Any,
+    exitstatus: int,
+    config: pytest.Config,
+) -> None:
+    """Print detailed impact explanation when `--impact-explain` is enabled."""
+    del exitstatus
+    if not config.getoption("--impact-explain"):
+        return
+
+    plan = config.stash.get(PLAN_KEY, None)
+    if plan is None or plan.mode == "disabled":
+        return
+
+    terminalreporter.section("ast-impact explanation")
+    terminalreporter.write_line(f"mode: {plan.mode}")
+    terminalreporter.write_line(f"base_ref: {plan.base_ref}")
+    if plan.worktree_root is not None:
+        terminalreporter.write_line(f"worktree_root: {plan.worktree_root}")
+    if plan.fallback_reason is not None:
+        terminalreporter.write_line(f"fallback_reason: {plan.fallback_reason}")
+
+    changed = sorted(_relative_posix(p, plan.worktree_root) for p in plan.changed_files)
+    terminalreporter.write_line(f"changed_files ({len(changed)}):")
+    for rel in changed:
+        terminalreporter.write_line(f"  - {rel}")
+
+    if plan.selected_test_files is not None:
+        selected = sorted(_relative_posix(p, plan.worktree_root) for p in plan.selected_test_files)
+        terminalreporter.write_line(f"selected_test_files ({len(selected)}):")
+        for rel in selected:
+            terminalreporter.write_line(f"  - {rel}")
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    """Handle zero-impact exit status and write optional `--impact-report` JSON."""
+    plan = session.config.stash.get(PLAN_KEY, None)
+    plugin_cfg = session.config.stash.get(CONFIG_KEY, PluginConfig())
+    if plan is None or plan.mode == "disabled":
+        return
+
+    collected_before_deselection = session.config.stash.get(COLLECTED_BEFORE_DESELECTION_KEY, False)
+    if (
+        plan.mode == "filtered"
+        and exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED
+        and plugin_cfg.empty_exit_zero
+        and not collected_before_deselection
+    ):
+        session.exitstatus = pytest.ExitCode.OK
+
+    report_path_opt: str | None = session.config.getoption("--impact-report")
+    if report_path_opt:
+        report_path = Path(report_path_opt)
+        if not report_path.is_absolute():
+            report_path = Path(session.config.invocation_params.dir) / report_path
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = serialize_report(plan)
+        report_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
