@@ -18,7 +18,7 @@ This roadmap tracks the evolution of `pytest-ast-impact` from its v0.1.0 statele
 
 ---
 
-## v0.2.0 — Pluggable DI Adapter Architecture & Static Binding Sync (Current Milestone)
+## v0.2.0 — Pluggable DI Adapter Architecture & Static Binding Sync (Completed)
 
 **Theme:** Close indirect Dependency Injection and dynamic-wiring recall gaps while remaining 100% static, stateless, and zero-dependency.
 
@@ -31,7 +31,20 @@ This roadmap tracks the evolution of `pytest-ast-impact` from its v0.1.0 statele
 
 ---
 
-## v0.3.0 — Modular Monolith Ergonomics & Parallel Execution
+## v0.3.0 — Barrel Precision, Ancestor Pruning & Diagnostics (Current Milestone)
+
+**Theme:** Eliminate false fan-out through barrel `__init__.py` modules and non-test helpers while preserving 100% soundness and surfacing unmatched `sync_config_globs` diagnostics.
+
+- [x] v0.3.0 design specification (`docs/superpowers/specs/2026-12-28-v03-precision-improvements-design.md`)
+- [x] Single-pass barrel `__init__.py` analyzer (`barrel.py`): top-level side-effect detection (`has_init_side_effects`) and cycle-safe multi-hop symbol re-export resolution (`extract_init_exports`, `resolve_barrel_target`)
+- [x] Ancestor-prefix pruning with soundness guarantees: prune pure ancestor package edges for submodule imports while preserving full invalidation on direct `__init__.py` edits, side-effecting `__init__.py` modules, and opt-in `strict_init_ancestors = true`
+- [x] Barrel-aware `ModuleInfo.symbol_imports` so all Layer 1 DI adapters resolve barrel re-exports automatically with zero adapter changes
+- [x] Actual test-file filtering (`test_file_globs`, default `["test_*.py", "*_test.py"]`): exclude non-test helpers (`fakes/*.py`, `support.py`, `helpers.py`) from `selected_test_files` while keeping them in the dependency graph for transitive BFS propagation
+- [x] Unmatched `sync_config_globs` diagnostics (`di/diagnostics.py`): `diagnostics:` notes in `--impact-explain` and top-level `"unmatched_sync_configs"` list in `--impact-report` JSON
+
+---
+
+## v0.4.0 — Modular Monolith Ergonomics & Parallel Execution
 
 **Theme:** Reduce unnecessary full-suite fallbacks and support real-world monolith test runners.
 
@@ -43,18 +56,17 @@ This roadmap tracks the evolution of `pytest-ast-impact` from its v0.1.0 statele
 
 ---
 
-## v0.4.0 — Precision & Large-Scale Performance
+## v0.5.0 — Fine-Grained Precision & Large-Scale Performance
 
 **Theme:** Higher precision on shared core modules and sub-second selection at 50k+ files.
 
 - **Function/symbol-level AST narrowing (opt-in):** Analyze `ast.FunctionDef` / `ast.ClassDef` diff hunks and imported symbol bindings (`from pkg.core.utils import foo`) so editing an unrelated helper inside a large `utils.py` does not trigger tests that only import `bar`.
-- **Re-export (`__init__.py` / `__all__`) precision:** Distinguish barrel re-exports in `__init__.py` from runtime side effects to avoid fan-out across unrelated sibling modules.
 - **Opt-in mtime/content-hash AST parse cache:** Local per-worktree cache (e.g., `.pytest_cache/v/ast_impact/`) storing per-file parsed imports keyed by `(mtime_ns, size, sha256)` — strictly read-only safe and worktree-local, keeping cold start zero while dropping repeated runs from ~500ms to <50ms.
 - **Benchmark harness:** Synthetic 1,000-file / 10,000-test modular monolith benchmark suite tracking analysis latency and collection speedup in CI.
 
 ---
 
-## v0.5.0 — Ecosystem, CI & Hybrid RTS
+## v0.6.0 — Ecosystem, CI & Hybrid RTS
 
 **Theme:** Production packaging, CI integrations, and optional hybrid coverage bridges.
 

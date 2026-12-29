@@ -6,7 +6,7 @@ import functools
 import os
 import re
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -19,6 +19,7 @@ SelectionMode = Literal["disabled", "filtered", "full_fallback"]
 DEFAULT_BASE_REF = "origin/main"
 DEFAULT_SRC_ROOTS: tuple[str, ...] = ("src",)
 DEFAULT_TEST_ROOTS: tuple[str, ...] = ("tests",)
+DEFAULT_TEST_FILE_GLOBS: tuple[str, ...] = ("test_*.py", "*_test.py")
 DEFAULT_GLOBAL_INVALIDATORS: tuple[str, ...] = (
     "pyproject.toml",
     "poetry.lock",
@@ -129,6 +130,8 @@ class PluginConfig:
     fallback_globs: tuple[str, ...] = ()
     extra_deps: dict[str, tuple[str, ...]] = field(default_factory=dict)
     empty_exit_zero: bool = True
+    strict_init_ancestors: bool = False
+    test_file_globs: tuple[str, ...] = DEFAULT_TEST_FILE_GLOBS
     di: DIConfig = field(default_factory=DIConfig)
 
 
@@ -144,6 +147,7 @@ class ImpactPlan:
     fallback_reason: str | None = None
     analysis_ms: int = 0
     di: DIReportSummary | None = None
+    unmatched_sync_configs: tuple[str, ...] = ()
 
 
 def _parse_str_tuple(raw: Any, key: str) -> tuple[str, ...]:
@@ -313,6 +317,12 @@ def load_config(worktree_root: Path) -> PluginConfig:
     if not isinstance(empty_exit_zero, bool):
         raise ConfigError("Expected boolean for 'empty_exit_zero' in [tool.pytest_ast_impact].")
 
+    strict_init_ancestors = section.get("strict_init_ancestors", False)
+    if not isinstance(strict_init_ancestors, bool):
+        raise ConfigError(
+            "Expected boolean for 'strict_init_ancestors' in [tool.pytest_ast_impact]."
+        )
+
     src_roots = (
         _parse_str_tuple(section["src_roots"], "src_roots")
         if "src_roots" in section
@@ -322,6 +332,11 @@ def load_config(worktree_root: Path) -> PluginConfig:
         _parse_str_tuple(section["test_roots"], "test_roots")
         if "test_roots" in section
         else DEFAULT_TEST_ROOTS
+    )
+    test_file_globs = (
+        _parse_str_tuple(section["test_file_globs"], "test_file_globs")
+        if "test_file_globs" in section
+        else DEFAULT_TEST_FILE_GLOBS
     )
     global_invalidators = (
         _parse_str_tuple(section["global_invalidators"], "global_invalidators")
@@ -344,6 +359,8 @@ def load_config(worktree_root: Path) -> PluginConfig:
         fallback_globs=fallback_globs,
         extra_deps=extra_deps,
         empty_exit_zero=empty_exit_zero,
+        strict_init_ancestors=strict_init_ancestors,
+        test_file_globs=test_file_globs,
         di=di,
     )
 
@@ -395,6 +412,27 @@ def _relative_posix(path: Path, worktree_root: Path) -> str:
 
 def _has_glob_chars(pattern: str) -> bool:
     return any(ch in _GLOB_CHARS for ch in pattern)
+
+
+def is_test_file(
+    path: Path,
+    worktree_root: Path,
+    test_file_globs: Sequence[str] = DEFAULT_TEST_FILE_GLOBS,
+) -> bool:
+    """Return True if `path` is a `.py` test module matching `test_file_globs`."""
+    if path.suffix != ".py" or path.name in {"conftest.py", "__init__.py"}:
+        return False
+    resolved_root = worktree_root.resolve()
+    resolved_path = path.resolve() if path.is_absolute() else (resolved_root / path).resolve()
+    rel_posix = _relative_posix(resolved_path, resolved_root)
+    for pattern in test_file_globs:
+        norm_pattern = _normalize_posix(pattern)
+        if "/" not in norm_pattern:
+            if match_glob(path.name, norm_pattern):
+                return True
+        elif match_glob(rel_posix, norm_pattern):
+            return True
+    return False
 
 
 def find_fallback_reason(
@@ -462,7 +500,7 @@ def resolve_extra_deps(
                     selected.add(candidate)
                 elif candidate.is_dir():
                     for py_file in iter_python_files(candidate):
-                        if py_file.name not in {"conftest.py", "__init__.py"}:
+                        if is_test_file(py_file, resolved_root, cfg.test_file_globs):
                             selected.add(py_file)
                 continue
 
@@ -470,13 +508,16 @@ def resolve_extra_deps(
             if not search_base.exists():
                 continue
             if search_base.is_file():
-                rel = _relative_posix(search_base.resolve(), resolved_root)
-                if search_base.suffix == ".py" and match_glob(rel, norm_target):
-                    selected.add(search_base.resolve())
+                resolved_base = search_base.resolve()
+                rel = _relative_posix(resolved_base, resolved_root)
+                if is_test_file(resolved_base, resolved_root, cfg.test_file_globs) and match_glob(
+                    rel, norm_target
+                ):
+                    selected.add(resolved_base)
                 continue
 
             for py_file in iter_python_files(search_base):
-                if py_file.name in {"conftest.py", "__init__.py"}:
+                if not is_test_file(py_file, resolved_root, cfg.test_file_globs):
                     continue
                 if match_glob(_relative_posix(py_file, resolved_root), norm_target):
                     selected.add(py_file)

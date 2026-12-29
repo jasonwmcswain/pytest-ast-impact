@@ -21,6 +21,10 @@ from pytest_ast_impact.config import (
     resolve_extra_deps,
 )
 from pytest_ast_impact.di import DIAdapterError
+from pytest_ast_impact.di.diagnostics import (
+    find_unmatched_sync_configs,
+    format_unmatched_sync_config_notes,
+)
 from pytest_ast_impact.git_diff import GitDiffError, get_changed_files, get_worktree_root
 from pytest_ast_impact.graph import analyze_impact_graph
 
@@ -136,6 +140,8 @@ def build_impact_plan(
             di_cfg=plugin_cfg.di,
             generated_bindings=generated_bindings,
             bindings_file_loaded=bindings_loaded,
+            strict_init_ancestors=plugin_cfg.strict_init_ancestors,
+            test_file_globs=plugin_cfg.test_file_globs,
         )
     except (ConfigError, DIAdapterError) as exc:
         plan = ImpactPlan(
@@ -151,6 +157,13 @@ def build_impact_plan(
 
     extra_selected = resolve_extra_deps(changed_files, worktree_root, plugin_cfg)
     selected = frozenset(ast_selected | extra_selected)
+    unmatched_sync_configs = find_unmatched_sync_configs(
+        changed_files,
+        worktree_root,
+        plugin_cfg.di,
+        generated_bindings,
+        plugin_cfg.extra_deps,
+    )
 
     plan = ImpactPlan(
         mode="filtered",
@@ -161,6 +174,7 @@ def build_impact_plan(
         fallback_reason=None,
         analysis_ms=_elapsed_ms(start),
         di=di_summary,
+        unmatched_sync_configs=unmatched_sync_configs,
     )
     return plan, plugin_cfg, False
 
@@ -185,6 +199,7 @@ def serialize_report(plan: ImpactPlan) -> dict[str, Any]:
             "selected_file_count": len(selected_list) if selected_list is not None else None,
             "analysis_ms": plan.analysis_ms,
         },
+        "unmatched_sync_configs": list(plan.unmatched_sync_configs),
     }
     if plan.di is not None:
         payload["di"] = {
@@ -341,6 +356,11 @@ def pytest_terminal_summary(
         terminalreporter.write_line(f"selected_test_files ({len(selected)}):")
         for rel in selected:
             terminalreporter.write_line(f"  - {rel}")
+
+    if plan.unmatched_sync_configs:
+        terminalreporter.write_line("diagnostics:")
+        for note in format_unmatched_sync_config_notes(plan.unmatched_sync_configs):
+            terminalreporter.write_line(f"  - {note}")
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:

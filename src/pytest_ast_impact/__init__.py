@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from pytest_ast_impact.barrel import (
+    BarrelExports,
+    extract_init_exports,
+    has_init_side_effects,
+    resolve_barrel_target,
+)
 from pytest_ast_impact.config import (
     ConfigError,
     DIConfig,
@@ -20,6 +26,7 @@ from pytest_ast_impact.di.base import (
 
 __all__ = [
     "AnalysisContext",
+    "BarrelExports",
     "ConfigError",
     "DIAdapter",
     "DIConfig",
@@ -31,6 +38,9 @@ __all__ = [
     "PluginConfig",
     "SelectionMode",
     "__version__",
+    "extract_init_exports",
+    "has_init_side_effects",
+    "resolve_barrel_target",
 ]
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
