@@ -136,3 +136,19 @@ def test_raises_git_diff_error_when_no_common_ancestor(tmp_path: Path) -> None:
 
     with pytest.raises(GitDiffError):
         get_changed_files(base_ref="main", cwd=repo)
+
+
+def test_renamed_file_includes_both_old_and_new_paths(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    _git(repo, "checkout", "-b", "rename-branch")
+    _git(repo, "mv", "src/pkg/a.py", "src/pkg/a_renamed.py")
+    _git(repo, "commit", "-m", "rename a.py")
+
+    # Also test a staged rename in the working tree
+    _git(repo, "mv", "src/pkg/b.py", "src/pkg/b_renamed.py")
+
+    _, changed = get_changed_files(base_ref="main", cwd=repo)
+    assert (repo / "src" / "pkg" / "a.py").resolve(strict=False) in changed
+    assert (repo / "src" / "pkg" / "a_renamed.py").resolve() in changed
+    assert (repo / "src" / "pkg" / "b.py").resolve(strict=False) in changed
+    assert (repo / "src" / "pkg" / "b_renamed.py").resolve() in changed

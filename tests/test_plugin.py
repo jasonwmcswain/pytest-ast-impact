@@ -398,3 +398,131 @@ def test_impact_report_json_and_explain_output(pytester: pytest.Pytester) -> Non
     assert payload["stats"]["selected_file_count"] == 2
     assert isinstance(payload["stats"]["analysis_ms"], int)
     assert payload["stats"]["analysis_ms"] >= 0
+
+
+def test_pytest_ignore_collect_respects_user_ignore_flags(pytester: pytest.Pytester) -> None:
+    repo = _create_monolith_repo(pytester.path)
+
+    # Disabled mode: --ignore must still work
+    res_disabled = pytester.runpytest(
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--ignore=tests/cli/test_c.py",
+    )
+    assert res_disabled.ret == pytest.ExitCode.OK
+    res_disabled.assert_outcomes(passed=2)
+
+    # Filtered mode: --ignore must still exclude an otherwise-selected test
+    _write(repo / "src" / "pkg" / "core" / "a.py", "def value() -> int:\n    return 1\n# edit\n")
+    res_filtered = pytester.runpytest(
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+        "--ignore=tests/web/test_b.py",
+    )
+    assert res_filtered.ret == pytest.ExitCode.OK
+    res_filtered.assert_outcomes(passed=1)
+
+
+def test_pytest_ignore_collect_returns_none_for_dirs_conftest_init_and_selected(
+    tmp_path: Path,
+) -> None:
+    from pytest_ast_impact.config import ImpactPlan
+    from pytest_ast_impact.plugin import PLAN_KEY, pytest_ignore_collect
+
+    selected_file = (tmp_path / "tests" / "test_a.py").resolve()
+    unselected_file = (tmp_path / "tests" / "test_b.py").resolve()
+    conftest_file = (tmp_path / "tests" / "conftest.py").resolve()
+    init_file = (tmp_path / "tests" / "__init__.py").resolve()
+    tests_dir = (tmp_path / "tests").resolve()
+    tests_dir.mkdir(parents=True)
+
+    class _FakeConfig:
+        def __init__(self, plan: ImpactPlan) -> None:
+            self.stash = {PLAN_KEY: plan}
+
+    filtered_cfg = _FakeConfig(
+        ImpactPlan(
+            mode="filtered",
+            base_ref="main",
+            selected_test_files=frozenset({selected_file}),
+        )
+    )
+    assert pytest_ignore_collect(tests_dir, filtered_cfg) is None  # type: ignore[arg-type]
+    assert pytest_ignore_collect(conftest_file, filtered_cfg) is None  # type: ignore[arg-type]
+    assert pytest_ignore_collect(init_file, filtered_cfg) is None  # type: ignore[arg-type]
+    assert pytest_ignore_collect(selected_file, filtered_cfg) is None  # type: ignore[arg-type]
+    assert pytest_ignore_collect(unselected_file, filtered_cfg) is True  # type: ignore[arg-type]
+
+    disabled_cfg = _FakeConfig(ImpactPlan(mode="disabled", base_ref="main"))
+    assert pytest_ignore_collect(unselected_file, disabled_cfg) is None  # type: ignore[arg-type]
+
+
+def test_conftest_fixture_dependency_runs_tests_without_direct_import(
+    pytester: pytest.Pytester,
+) -> None:
+    repo = _create_monolith_repo(pytester.path)
+    _write(
+        repo / "tests" / "web" / "conftest.py",
+        "import pytest\nfrom pkg.web.b import render\n\n"
+        "@pytest.fixture\ndef rendered():\n    return render()\n",
+    )
+    _write(
+        repo / "tests" / "web" / "test_fixture_only.py",
+        "def test_uses_fixture(rendered):\n    assert rendered == 2\n",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add fixture-only web test")
+
+    _write(
+        repo / "src" / "pkg" / "web" / "b.py",
+        "from pkg.core.a import value\n\ndef render() -> int:\n    return value() + 1\n# edit\n",
+    )
+
+    result = pytester.runpytest(
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+    )
+    assert result.ret == pytest.ExitCode.OK
+    result.assert_outcomes(passed=2)
+
+
+def test_relative_impact_report_uses_invocation_dir_even_after_chdir(
+    pytester: pytest.Pytester,
+) -> None:
+    repo = _create_monolith_repo(pytester.path)
+    subdir = repo / "other_cwd"
+    subdir.mkdir()
+    _write(
+        repo / "tests" / "cli" / "test_c.py",
+        f"import os\nfrom pkg.cli import c\n\ndef test_c():\n    os.chdir({str(subdir)!r})\n"
+        "    assert c.run() == 42\n",
+    )
+
+    result = pytester.runpytest(
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+        "--impact-report=reports/out.json",
+    )
+    assert result.ret == pytest.ExitCode.OK
+    assert (repo / "reports" / "out.json").is_file()
+    assert not (subdir / "reports" / "out.json").exists()
+
+
+def test_unused_test_helper_and_test_init_edit_exit_zero(pytester: pytest.Pytester) -> None:
+    repo = _create_monolith_repo(pytester.path)
+    _write(repo / "tests" / "__init__.py", "# marker\n")
+    _write(repo / "tests" / "unused_helper.py", "HELPER = 1\n")
+
+    result = pytester.runpytest(
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+    )
+    assert result.ret == pytest.ExitCode.OK

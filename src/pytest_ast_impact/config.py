@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import functools
+import os
 import re
 import tomllib
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -21,7 +23,38 @@ DEFAULT_GLOBAL_INVALIDATORS: tuple[str, ...] = (
     "conftest.py",
 )
 
+PRUNED_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        "venv",
+        ".tox",
+        ".nox",
+        "node_modules",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        "build",
+        "dist",
+    }
+)
+
 _GLOB_CHARS = frozenset("*?[")
+
+
+def iter_python_files(root: Path) -> Iterator[Path]:
+    """Yield resolved `.py` files under `root`, pruning VCS, venv, and cache directories."""
+    if not root.is_dir():
+        return
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in PRUNED_DIRS and not d.endswith(".egg-info")]
+        base = Path(dirpath)
+        for filename in filenames:
+            if filename.endswith(".py"):
+                yield (base / filename).resolve()
 
 
 class ConfigError(ValueError):
@@ -251,9 +284,9 @@ def resolve_extra_deps(
                 if candidate.is_file() and candidate.suffix == ".py":
                     selected.add(candidate)
                 elif candidate.is_dir():
-                    for py_file in candidate.rglob("*.py"):
-                        if py_file.name != "conftest.py":
-                            selected.add(py_file.resolve())
+                    for py_file in iter_python_files(candidate):
+                        if py_file.name not in {"conftest.py", "__init__.py"}:
+                            selected.add(py_file)
                 continue
 
             search_base = _static_prefix_dir(resolved_root, norm_target)
@@ -265,11 +298,10 @@ def resolve_extra_deps(
                     selected.add(search_base.resolve())
                 continue
 
-            for py_file in search_base.rglob("*.py"):
-                if py_file.name == "conftest.py":
+            for py_file in iter_python_files(search_base):
+                if py_file.name in {"conftest.py", "__init__.py"}:
                     continue
-                resolved_file = py_file.resolve()
-                if match_glob(_relative_posix(resolved_file, resolved_root), norm_target):
-                    selected.add(resolved_file)
+                if match_glob(_relative_posix(py_file, resolved_root), norm_target):
+                    selected.add(py_file)
 
     return selected

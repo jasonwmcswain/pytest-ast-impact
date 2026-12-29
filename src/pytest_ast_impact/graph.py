@@ -8,7 +8,11 @@ from collections import defaultdict, deque
 from collections.abc import Sequence
 from pathlib import Path
 
+from pytest_ast_impact.config import iter_python_files
+
 logger = logging.getLogger(__name__)
+
+_NON_TEST_FILENAMES: frozenset[str] = frozenset({"conftest.py", "__init__.py"})
 
 
 def path_to_module(path: Path, root: Path) -> str:
@@ -32,9 +36,9 @@ def _add_module_and_prefixes(target: set[str], module_name: str) -> None:
 
 def _parse_file(file_path: Path) -> ast.AST | None:
     try:
-        source = file_path.read_text(encoding="utf-8")
+        source = file_path.read_bytes()
         return ast.parse(source, filename=str(file_path))
-    except (SyntaxError, UnicodeDecodeError, OSError) as exc:
+    except (SyntaxError, UnicodeDecodeError, ValueError, OSError) as exc:
         logger.warning("pytest-ast-impact: skipping unparseable file %s: %s", file_path, exc)
         return None
 
@@ -101,11 +105,16 @@ def extract_imports(
     )
 
 
-def _find_containing_root(path: Path, roots: Sequence[Path]) -> Path | None:
+def _find_most_specific_root(path: Path, roots: Sequence[Path]) -> Path | None:
+    best: Path | None = None
+    best_depth = -1
     for root in roots:
         if path.is_relative_to(root):
-            return root
-    return None
+            depth = len(root.parts)
+            if depth > best_depth:
+                best = root
+                best_depth = depth
+    return best
 
 
 def _test_module_names(
@@ -135,30 +144,38 @@ def build_reverse_dependency_graph(
     resolved_test_roots = [r.resolve() for r in test_roots]
 
     reverse_graph: dict[str, set[Path]] = defaultdict(set)
-    seen_files: set[Path] = set()
+    parsed_trees: dict[Path, ast.AST | None] = {}
+    seen_src: set[Path] = set()
+    seen_test: set[Path] = set()
+
+    def _get_tree(resolved: Path) -> ast.AST | None:
+        if resolved not in parsed_trees:
+            parsed_trees[resolved] = _parse_file(resolved)
+        return parsed_trees[resolved]
 
     for src_root in resolved_src_roots:
-        if not src_root.is_dir():
-            continue
-        for py_file in src_root.rglob("*.py"):
-            resolved = py_file.resolve()
-            if resolved in seen_files:
+        for resolved in iter_python_files(src_root):
+            if resolved in seen_src:
                 continue
-            seen_files.add(resolved)
+            seen_src.add(resolved)
+            tree = _get_tree(resolved)
+            if tree is None:
+                continue
             mod_name = path_to_module(resolved, src_root)
             is_pkg = resolved.name == "__init__.py"
-            for imp in extract_imports(resolved, current_module=mod_name, is_package=is_pkg):
+            for imp in _extract_imports_from_tree(
+                tree,
+                current_module=mod_name,
+                is_package=is_pkg,
+            ):
                 reverse_graph[imp].add(resolved)
 
     for test_root in resolved_test_roots:
-        if not test_root.is_dir():
-            continue
-        for py_file in test_root.rglob("*.py"):
-            resolved = py_file.resolve()
-            if resolved in seen_files:
+        for resolved in iter_python_files(test_root):
+            if resolved in seen_test:
                 continue
-            seen_files.add(resolved)
-            tree = _parse_file(resolved)
+            seen_test.add(resolved)
+            tree = _get_tree(resolved)
             if tree is None:
                 continue
             is_pkg = resolved.name == "__init__.py"
@@ -176,7 +193,33 @@ def build_reverse_dependency_graph(
             for imp in imports:
                 reverse_graph[imp].add(resolved)
 
+    root_conftest = (resolved_worktree / "conftest.py").resolve()
+    if root_conftest.is_file() and root_conftest not in seen_test:
+        tree = _get_tree(root_conftest)
+        if tree is not None:
+            for imp in _extract_imports_from_tree(
+                tree, current_module="conftest", is_package=False
+            ):
+                reverse_graph[imp].add(root_conftest)
+
     return reverse_graph
+
+
+def _classify_path(
+    path: Path,
+    src_roots: Sequence[Path],
+    test_roots: Sequence[Path],
+) -> tuple[Path | None, Path | None, bool]:
+    """Return `(src_root, test_root, is_test_primary)` using deepest-root precedence."""
+    src_root = _find_most_specific_root(path, src_roots)
+    test_root = _find_most_specific_root(path, test_roots)
+    if test_root is None:
+        return src_root, None, False
+    if src_root is None:
+        return None, test_root, True
+    if len(src_root.parts) > len(test_root.parts):
+        return src_root, test_root, False
+    return src_root, test_root, True
 
 
 def find_affected_test_files(
@@ -201,6 +244,7 @@ def find_affected_test_files(
 
     affected_tests: set[Path] = set()
     visited: set[str] = set()
+    visited_conftests: set[Path] = set()
     queue: deque[str] = deque()
 
     def _enqueue(mod: str) -> None:
@@ -208,36 +252,63 @@ def find_affected_test_files(
             visited.add(mod)
             queue.append(mod)
 
+    def _register_test_file(path: Path, test_root: Path) -> None:
+        if path.is_file() and path.name not in _NON_TEST_FILENAMES:
+            affected_tests.add(path)
+        for test_mod in _test_module_names(path, resolved_worktree, test_root):
+            _enqueue(test_mod)
+
+    def _propagate_conftest(conftest_path: Path) -> None:
+        if conftest_path in visited_conftests:
+            return
+        visited_conftests.add(conftest_path)
+        if conftest_path.parent == resolved_worktree:
+            for t_root in resolved_test_roots:
+                for candidate in iter_python_files(t_root):
+                    src_r, test_r, is_test = _classify_path(
+                        candidate, resolved_src_roots, resolved_test_roots
+                    )
+                    del src_r
+                    if is_test and test_r is not None:
+                        _register_test_file(candidate, test_r)
+        else:
+            for candidate in iter_python_files(conftest_path.parent):
+                _, test_r, is_test = _classify_path(
+                    candidate, resolved_src_roots, resolved_test_roots
+                )
+                if is_test and test_r is not None:
+                    _register_test_file(candidate, test_r)
+
     for changed in changed_files:
         if changed.suffix != ".py":
             continue
         normalized = changed.resolve(strict=False)
 
-        test_root = _find_containing_root(normalized, resolved_test_roots)
-        if test_root is not None:
-            if normalized.is_file() and normalized.name != "conftest.py":
-                affected_tests.add(normalized)
-            for test_mod in _test_module_names(normalized, resolved_worktree, test_root):
-                _enqueue(test_mod)
+        if normalized.name == "conftest.py":
+            _propagate_conftest(normalized)
             continue
 
-        src_root = _find_containing_root(normalized, resolved_src_roots)
+        src_root, test_root, is_test_primary = _classify_path(
+            normalized, resolved_src_roots, resolved_test_roots
+        )
         if src_root is not None:
             _enqueue(path_to_module(normalized, src_root))
+        if is_test_primary and test_root is not None:
+            _register_test_file(normalized, test_root)
 
     while queue:
         current_mod = queue.popleft()
         for consumer_path in reverse_graph.get(current_mod, ()):
-            test_root = _find_containing_root(consumer_path, resolved_test_roots)
-            if test_root is not None:
-                if consumer_path.is_file() and consumer_path.name != "conftest.py":
-                    affected_tests.add(consumer_path)
-                for test_mod in _test_module_names(consumer_path, resolved_worktree, test_root):
-                    _enqueue(test_mod)
+            if consumer_path.name == "conftest.py":
+                _propagate_conftest(consumer_path)
                 continue
 
-            src_root = _find_containing_root(consumer_path, resolved_src_roots)
+            src_root, test_root, is_test_primary = _classify_path(
+                consumer_path, resolved_src_roots, resolved_test_roots
+            )
             if src_root is not None:
                 _enqueue(path_to_module(consumer_path, src_root))
+            if is_test_primary and test_root is not None:
+                _register_test_file(consumer_path, test_root)
 
     return frozenset(affected_tests)

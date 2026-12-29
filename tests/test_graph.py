@@ -201,3 +201,89 @@ def test_syntax_error_and_invalid_utf8_log_warning_without_crashing(
         assert extract_imports(bad_bytes) == set()
 
     assert len(caplog.records) >= 2
+
+
+def test_conftest_importing_changed_src_propagates_to_subtree_and_root(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    src = root / "src"
+    tests = root / "tests"
+
+    db_py = _write(src / "pkg" / "core" / "db.py", "def connect(): return 'ok'\n")
+    auth_py = _write(src / "pkg" / "core" / "auth.py", "def token(): return 't'\n")
+
+    # Subdirectory conftest imports db; test uses fixture without importing db
+    _write(tests / "web" / "conftest.py", "from pkg.core.db import connect\n")
+    web_test = _write(tests / "web" / "test_users.py", "def test_u(db): assert db\n")
+    nested_web_test = _write(
+        tests / "web" / "sub" / "test_nested.py", "def test_n(db): assert db\n"
+    )
+    cli_test = _write(tests / "cli" / "test_cli.py", "def test_c(): assert True\n")
+
+    # Root conftest imports auth
+    _write(root / "conftest.py", "from pkg.core.auth import token\n")
+
+    affected_db = find_affected_test_files(
+        changed_files=frozenset({db_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+    )
+    assert affected_db == frozenset({web_test, nested_web_test})
+
+    affected_auth = find_affected_test_files(
+        changed_files=frozenset({auth_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+    )
+    assert affected_auth == frozenset({web_test, nested_web_test, cli_test})
+
+
+def test_overlapping_src_and_test_roots_and_pruned_venv(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    src = root / "src"
+    tests = root / "tests"
+
+    a_py = _write(src / "pkg" / "a.py", "X = 1\n")
+    test_a = _write(tests / "test_a.py", "from pkg import a\n")
+    # Vendored file inside .venv should never be indexed or selected
+    _write(root / ".venv" / "lib" / "test_vendored.py", "from pkg import a\n")
+
+    # Overlapping case: test_roots=["."], src_roots=["src"]
+    affected_overlap = find_affected_test_files(
+        changed_files=frozenset({a_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[root],
+    )
+    assert affected_overlap == frozenset({test_a})
+
+    # Flat layout case: src_roots=["."], test_roots=["tests"]
+    flat_mod = _write(root / "flat_pkg" / "mod.py", "Y = 2\n")
+    _write(tests / "helpers.py", "from flat_pkg import mod\n")
+    flat_test = _write(tests / "test_flat.py", "from helpers import mod\n")
+    affected_flat = find_affected_test_files(
+        changed_files=frozenset({flat_mod}),
+        worktree_root=root,
+        src_roots=[root],
+        test_roots=[tests],
+    )
+    assert flat_test in affected_flat
+
+
+def test_extract_imports_handles_utf8_bom_pep263_and_null_bytes(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    bom_file = tmp_path / "bom.py"
+    bom_file.write_bytes(b"\xef\xbb\xbfimport pkg.bom_mod\n")
+    assert "pkg.bom_mod" in extract_imports(bom_file)
+
+    latin1_file = tmp_path / "latin1.py"
+    latin1_file.write_bytes(b"# -*- coding: latin-1 -*-\n# caf\xe9\nimport pkg.latin_mod\n")
+    assert "pkg.latin_mod" in extract_imports(latin1_file)
+
+    null_file = tmp_path / "null_bytes.py"
+    null_file.write_bytes(b"import pkg.a\x00\n")
+    with caplog.at_level(logging.WARNING):
+        assert extract_imports(null_file) == set()
+    assert len(caplog.records) >= 1

@@ -69,11 +69,11 @@ def get_changed_files(
         raise GitDiffError(f"Could not determine merge-base between HEAD and '{base_ref}'.")
 
     branch_diff_raw = _run_git(
-        ["diff", "--name-only", "-z", f"{merge_base}...HEAD"],
+        ["diff", "--no-renames", "--name-only", "-z", f"{merge_base}...HEAD"],
         cwd=worktree_root,
     )
     working_diff_raw = _run_git(
-        ["diff", "--name-only", "-z", "HEAD"],
+        ["diff", "--no-renames", "--name-only", "-z", "HEAD"],
         cwd=worktree_root,
     )
     untracked_raw = _run_git(

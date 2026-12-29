@@ -23,6 +23,7 @@ from pytest_ast_impact.graph import find_affected_test_files
 
 PLAN_KEY = pytest.StashKey[ImpactPlan]()
 CONFIG_KEY = pytest.StashKey[PluginConfig]()
+COLLECTED_BEFORE_DESELECTION_KEY = pytest.StashKey[bool]()
 
 
 def _elapsed_ms(start: float) -> int:
@@ -219,19 +220,28 @@ def pytest_configure(config: pytest.Config) -> None:
         )
 
 
-def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool:
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
     """Skip unaffected `.py` test files before pytest parses or imports them."""
     plan = config.stash.get(PLAN_KEY, None)
     if plan is None or plan.mode != "filtered" or plan.selected_test_files is None:
-        return False
+        return None
 
-    if collection_path.is_dir() or collection_path.name == "conftest.py":
-        return False
+    if collection_path.is_dir() or collection_path.name in {"conftest.py", "__init__.py"}:
+        return None
 
-    if collection_path.suffix == ".py":
-        return collection_path.resolve() not in plan.selected_test_files
+    if (
+        collection_path.suffix == ".py"
+        and collection_path.resolve() not in plan.selected_test_files
+    ):
+        return True
 
-    return False
+    return None
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Record whether any tests were collected before `-k`/`-m` deselection."""
+    config.stash[COLLECTED_BEFORE_DESELECTION_KEY] = bool(items)
 
 
 def pytest_report_header(config: pytest.Config) -> list[str] | None:
@@ -292,17 +302,20 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     if plan is None or plan.mode == "disabled":
         return
 
+    collected_before_deselection = session.config.stash.get(COLLECTED_BEFORE_DESELECTION_KEY, False)
     if (
         plan.mode == "filtered"
-        and not plan.selected_test_files
         and exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED
         and plugin_cfg.empty_exit_zero
+        and not collected_before_deselection
     ):
         session.exitstatus = pytest.ExitCode.OK
 
     report_path_opt: str | None = session.config.getoption("--impact-report")
     if report_path_opt:
         report_path = Path(report_path_opt)
+        if not report_path.is_absolute():
+            report_path = Path(session.config.invocation_params.dir) / report_path
         report_path.parent.mkdir(parents=True, exist_ok=True)
         payload = serialize_report(plan)
         report_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
