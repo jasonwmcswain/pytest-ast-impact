@@ -132,39 +132,49 @@ EdgeKind = Literal[
     "generated_binding",
 ]
 
+
 @dataclass(frozen=True)
 class ModuleInfo:
     """Single-pass parsed representation of a Python module in the worktree."""
-    path: Path                        # Resolved absolute path
-    module_name: str                  # Dotted module name (e.g. "app.core.auth")
-    is_package: bool                  # True for __init__.py
-    is_test: bool                     # True if classified under test_roots
-    tree: ast.AST                     # Parsed AST (shared across all adapters)
-    symbol_imports: Mapping[str, str] # Local name -> resolved dotted target (e.g. {"UserRepo": "app.core.ports.UserRepo"})
+
+    path: Path  # Resolved absolute path
+    module_name: str  # Dotted module name (e.g. "app.core.auth")
+    is_package: bool  # True for __init__.py
+    is_test: bool  # True if classified under test_roots
+    tree: ast.AST  # Parsed AST (shared across all adapters)
+    symbol_imports: Mapping[
+        str, str
+    ]  # Local name -> resolved dotted target (e.g. {"UserRepo": "app.core.ports.UserRepo"})
+
 
 @dataclass(frozen=True)
 class DIEdge:
     """Directed propagation edge: if `provider` changes, propagate impact to `consumer`."""
-    provider: str                     # Dotted module name (e.g. "app.repos.postgres")
-    consumer: str | Path              # Dotted module name OR resolved Path (e.g. test file / directory)
+
+    provider: str  # Dotted module name (e.g. "app.repos.postgres")
+    consumer: str | Path  # Dotted module name OR resolved Path (e.g. test file / directory)
     kind: EdgeKind
-    adapter: str                      # Adapter name (e.g. "subtype", "fastapi")
-    detail: str = ""                  # Human-readable reason for --impact-explain
+    adapter: str  # Adapter name (e.g. "subtype", "fastapi")
+    detail: str = ""  # Human-readable reason for --impact-explain
+
 
 @dataclass(frozen=True)
 class AnalysisContext:
     """Read-only repository index passed to every DIAdapter."""
+
     worktree_root: Path
     src_roots: tuple[Path, ...]
     test_roots: tuple[Path, ...]
-    modules: Mapping[str, ModuleInfo]          # module_name -> ModuleInfo
-    modules_by_path: Mapping[Path, ModuleInfo] # resolved path -> ModuleInfo
-    known_src_modules: frozenset[str]          # All dotted module names under src_roots
-    ignored_bases: frozenset[str]              # Excluded base classes/modules for subtype adapter
-    container_modules: tuple[str, ...] = ()    # Worktree-relative globs for generic container calls
+    modules: Mapping[str, ModuleInfo]  # module_name -> ModuleInfo
+    modules_by_path: Mapping[Path, ModuleInfo]  # resolved path -> ModuleInfo
+    known_src_modules: frozenset[str]  # All dotted module names under src_roots
+    ignored_bases: frozenset[str]  # Excluded base classes/modules for subtype adapter
+    container_modules: tuple[str, ...] = ()  # Worktree-relative globs for generic container calls
+
 
 class DIAdapter(Protocol):
     """Protocol implemented by built-in and third-party DI adapters."""
+
     name: str
 
     def extract_edges(self, ctx: AnalysisContext) -> Iterable[DIEdge]:
