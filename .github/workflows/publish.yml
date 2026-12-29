@@ -3,9 +3,6 @@ name: Publish to PyPI
 on:
   release:
     types: [published]
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       repository:
@@ -63,6 +60,8 @@ jobs:
     name: Publish to PyPI
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write
     environment:
       name: ${{ github.event.inputs.repository == 'testpypi' && 'testpypi' || 'pypi' }}
       url: ${{ github.event.inputs.repository == 'testpypi' && 'https://test.pypi.org/project/pytest-ast-impact/' || 'https://pypi.org/project/pytest-ast-impact/' }}
@@ -75,13 +74,8 @@ jobs:
       - name: Publish to PyPI
         if: ${{ github.event.inputs.repository != 'testpypi' }}
         uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          user: ${{ secrets.PYPI_USERNAME }}
-          password: ${{ secrets.PYPI_PASSWORD }}
       - name: Publish to TestPyPI
         if: ${{ github.event.inputs.repository == 'testpypi' }}
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          user: ${{ secrets.PYPI_USERNAME }}
-          password: ${{ secrets.PYPI_PASSWORD }}
           repository-url: https://test.pypi.org/legacy/
