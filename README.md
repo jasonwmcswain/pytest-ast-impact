@@ -33,7 +33,7 @@ Built for large Python modular monoliths (10,000+ tests) and concurrent agent wo
 
 Every push and pull request is verified in [GitHub Actions CI](https://github.com/jasonwmcswain/pytest-ast-impact/actions/workflows/ci.yml):
 
-- **Enforced coverage floor (`>=90%`):** Measured via `pytest-cov` with live badges automatically updated on `main`.
+- **Enforced coverage floor (`>=90%`):** Measured via `coverage.py` with live badges automatically updated on `main`.
 - **Cross-version matrix:** Tested against Python `3.11`, `3.12`, and `3.13` as well as `pytest 7.x` and latest `pytest`.
 - **Static & security checks:** Strict `mypy` type checking (`strict = true`), PEP 561 `py.typed` marker, `ruff` formatting/linting, and `flake8-bandit` (`S`) security rules.
 - **Zero extra runtime dependencies:** Uses Python's standard library and `pytest>=7.0` only — minimal supply-chain surface.
