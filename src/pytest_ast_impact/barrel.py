@@ -256,39 +256,38 @@ def _resolve_barrel_inner(
     visited.add(key)
 
     direct_submod = f"{package_module}.{symbol}" if package_module else symbol
+
+    barrel = barrel_map.get(package_module)
+    if barrel is not None:
+        if symbol in barrel.local_defs:
+            return None
+
+        target = barrel.reexports.get(symbol)
+        if target is not None:
+            target_mod, trailing = _longest_known_prefix(target, known_src_modules)
+            if target_mod is None:
+                return None
+
+            if target_mod in barrel_map and len(trailing) == 1:
+                deeper = _resolve_barrel_inner(
+                    target_mod,
+                    trailing[0],
+                    barrel_map,
+                    known_src_modules,
+                    visited,
+                )
+                if deeper is _CYCLE_SENTINEL:
+                    return _CYCLE_SENTINEL
+                if isinstance(deeper, str):
+                    return deeper
+                return target_mod
+
+            return target_mod
+
     if direct_submod in known_src_modules:
         return direct_submod
 
-    barrel = barrel_map.get(package_module)
-    if barrel is None:
-        return None
-
-    if symbol in barrel.local_defs:
-        return None
-
-    target = barrel.reexports.get(symbol)
-    if target is None:
-        return None
-
-    target_mod, trailing = _longest_known_prefix(target, known_src_modules)
-    if target_mod is None:
-        return None
-
-    if target_mod in barrel_map and len(trailing) == 1:
-        deeper = _resolve_barrel_inner(
-            target_mod,
-            trailing[0],
-            barrel_map,
-            known_src_modules,
-            visited,
-        )
-        if deeper is _CYCLE_SENTINEL:
-            return _CYCLE_SENTINEL
-        if isinstance(deeper, str):
-            return deeper
-        return target_mod
-
-    return target_mod
+    return None
 
 
 def resolve_barrel_target(

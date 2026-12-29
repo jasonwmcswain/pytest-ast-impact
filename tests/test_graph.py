@@ -499,3 +499,24 @@ def test_deleted_module_under_package_with_init_still_selects_test(tmp_path: Pat
         test_roots=[tests],
     )
     assert affected == frozenset({test_a})
+
+
+def test_direct_edit_to_test_package_init_selects_subpackage_consumers(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    src = root / "src"
+    tests = root / "tests"
+
+    fakes_init = _write(tests / "fakes" / "__init__.py", 'DEFAULT_TOKEN = "abc"\n')
+    _write(tests / "fakes" / "auth_fake.py", "def fake_login(): return True\n")
+    test_login = _write(
+        tests / "web" / "test_login.py",
+        "from tests.fakes.auth_fake import fake_login\n",
+    )
+
+    affected = find_affected_test_files(
+        changed_files=frozenset({fakes_init}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+    )
+    assert affected == frozenset({test_login})

@@ -451,6 +451,7 @@ def _build_graph_and_context(
                 is_test=False,
                 tree=tree,
                 symbol_imports=sym_imports,
+                barrel_map=barrel_map,
             )
             modules_by_path[resolved] = info
             if mod_name:
@@ -512,6 +513,7 @@ def _build_graph_and_context(
                     is_test=True,
                     tree=tree,
                     symbol_imports=sym_imports,
+                    barrel_map=barrel_map,
                 )
                 modules_by_path[resolved] = info
                 for mname in mod_names:
@@ -547,6 +549,7 @@ def _build_graph_and_context(
                     is_test=True,
                     tree=tree,
                     symbol_imports=sym_imports,
+                    barrel_map=barrel_map,
                 )
                 modules_by_path[root_conftest] = info
                 if "conftest" not in modules:
@@ -802,7 +805,7 @@ def analyze_impact_graph(
         _dispatch_path(changed)
         normalized = changed.resolve(strict=False)
         if normalized.name == "__init__.py":
-            src_root, _, is_test_primary = _classify_path(
+            src_root, test_root, is_test_primary = _classify_path(
                 normalized, resolved_src_roots, resolved_test_roots
             )
             if src_root is not None and not is_test_primary:
@@ -810,6 +813,11 @@ def analyze_impact_graph(
                 if pkg_mod:
                     _enqueue(pkg_mod)
                     for consumer_path in ancestor_graph.get(pkg_mod, ()):
+                        _dispatch_path(consumer_path)
+            elif is_test_primary and test_root is not None:
+                for test_pkg_mod in _test_module_names(normalized, resolved_worktree, test_root):
+                    _enqueue(test_pkg_mod)
+                    for consumer_path in ancestor_graph.get(test_pkg_mod, ()):
                         _dispatch_path(consumer_path)
 
     traversed_edges: list[str] = []

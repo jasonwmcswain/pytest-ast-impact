@@ -645,3 +645,30 @@ def test_barrel_imported_subtype_adapter_recall_and_single_pass_parse(
         assert parse_counts[expected_file] == 1, (
             f"Expected single AST parse for {expected_file}, got {parse_counts[expected_file]}"
         )
+
+
+def test_package_attribute_barrel_di_recall(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    src = root / "src"
+    tests = root / "tests"
+
+    _write(src / "pkg" / "__init__.py", "")
+    _write(src / "pkg" / "ports" / "repo.py", "class UserRepo:\n    pass\n")
+    _write(src / "pkg" / "ports" / "__init__.py", "from .repo import UserRepo\n")
+    pg_py = _write(
+        src / "pkg" / "adapters" / "pg.py",
+        "from pkg import ports\n\nclass PgUserRepo(ports.UserRepo):\n    pass\n",
+    )
+    test_users = _write(
+        tests / "test_users.py",
+        "from pkg.ports import UserRepo\n\ndef test_u(): assert UserRepo\n",
+    )
+
+    affected, _ = analyze_impact_graph(
+        changed_files=frozenset({pg_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        di_cfg=DIConfig(enabled=True, adapters=("subtype",)),
+    )
+    assert affected == frozenset({test_users})

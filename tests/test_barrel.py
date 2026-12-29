@@ -370,3 +370,18 @@ class TestResolveBarrelTarget:
     def test_missing_package_in_barrel_map_returns_none(self) -> None:
         known = frozenset({"pkg"})
         assert resolve_barrel_target("pkg", "Anything", {}, known) is None
+
+    def test_reexport_and_local_def_shadow_submodule_name(self) -> None:
+        known = frozenset({"pkg", "pkg.config", "pkg.core", "pkg.core.settings"})
+        reexport_map = {
+            "pkg": extract_init_exports(
+                _parse("from pkg.core.settings import config\n"),
+                "pkg",
+            ),
+        }
+        assert resolve_barrel_target("pkg", "config", reexport_map, known) == "pkg.core.settings"
+
+        local_def_map = {
+            "pkg": extract_init_exports(_parse("def config():\n    return {}\n"), "pkg"),
+        }
+        assert resolve_barrel_target("pkg", "config", local_def_map, known) is None

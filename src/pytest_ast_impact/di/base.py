@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol
 
+from pytest_ast_impact.barrel import BarrelExports, resolve_barrel_target
+
 EdgeKind = Literal[
     "import",
     "subtype",
@@ -31,6 +33,7 @@ class ModuleInfo:
     is_test: bool
     tree: ast.AST
     symbol_imports: Mapping[str, str]
+    barrel_map: Mapping[str, BarrelExports] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -132,6 +135,26 @@ def _defined_module_names(tree: ast.AST) -> set[str]:
     return names
 
 
+def _resolve_with_barrels(
+    resolved: str,
+    mod: ModuleInfo,
+    known_src_modules: frozenset[str],
+) -> tuple[str, str | None]:
+    owner = resolve_dotted_to_module(resolved, known_src_modules)
+    if (
+        owner is not None
+        and mod.barrel_map
+        and owner in mod.barrel_map
+        and resolved.startswith(f"{owner}.")
+    ):
+        trailing = resolved[len(owner) + 1 :]
+        sym = trailing.split(".", 1)[0]
+        target_mod = resolve_barrel_target(owner, sym, mod.barrel_map, known_src_modules)
+        if target_mod is not None and target_mod != owner:
+            return (f"{target_mod}.{trailing}", target_mod)
+    return (resolved, owner)
+
+
 def resolve_symbol_to_module(
     expr: ast.expr,
     mod: ModuleInfo,
@@ -149,17 +172,17 @@ def resolve_symbol_to_module(
             imported_base = mod.symbol_imports[prefix]
             rest = ".".join(parts[end:])
             resolved = f"{imported_base}.{rest}" if rest else imported_base
-            return (resolved, resolve_dotted_to_module(resolved, known_src_modules))
+            return _resolve_with_barrels(resolved, mod, known_src_modules)
 
-    direct_owner = resolve_dotted_to_module(raw, known_src_modules)
+    direct_resolved, direct_owner = _resolve_with_barrels(raw, mod, known_src_modules)
     if direct_owner is not None:
-        return (raw, direct_owner)
+        return (direct_resolved, direct_owner)
 
     root = parts[0]
     local_names = _defined_module_names(mod.tree)
     if root in local_names and mod.module_name:
         resolved = f"{mod.module_name}.{raw}"
-        return (resolved, resolve_dotted_to_module(resolved, known_src_modules))
+        return _resolve_with_barrels(resolved, mod, known_src_modules)
 
     if root in _BUILTIN_NAMES:
         return (f"builtins.{raw}", None)
