@@ -9,12 +9,14 @@ from pytest_ast_impact.config import (
     DEFAULT_IGNORED_BASES,
     DEFAULT_SYNC_CONFIG_GLOBS,
     DEFAULT_SYNC_SCANNERS,
+    DEFAULT_TEST_FILE_GLOBS,
     ConfigError,
     DIConfig,
     DIReportSummary,
     ImpactPlan,
     PluginConfig,
     find_fallback_reason,
+    is_test_file,
     load_config,
     load_generated_bindings,
     match_glob,
@@ -310,3 +312,123 @@ def test_load_generated_bindings_raises_config_error_on_invalid_file(
     (tmp_path / DEFAULT_BINDINGS_FILE).write_text(content, encoding="utf-8")
     with pytest.raises(ConfigError, match=match):
         load_generated_bindings(tmp_path, DIConfig())
+
+
+def test_load_config_v03_defaults(tmp_path: Path) -> None:
+    cfg = load_config(tmp_path)
+    assert DEFAULT_TEST_FILE_GLOBS == ("test_*.py", "*_test.py")
+    assert cfg.strict_init_ancestors is False
+    assert cfg.test_file_globs == DEFAULT_TEST_FILE_GLOBS
+
+
+def test_load_config_parses_v03_fields(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        """
+[tool.pytest_ast_impact]
+strict_init_ancestors = true
+test_file_globs = ["test_*.py", "tests/specs/**/*.py"]
+""".strip(),
+        encoding="utf-8",
+    )
+    cfg = load_config(tmp_path)
+    assert cfg.strict_init_ancestors is True
+    assert cfg.test_file_globs == ("test_*.py", "tests/specs/**/*.py")
+
+
+@pytest.mark.parametrize(
+    ("toml_body", "match"),
+    [
+        ("[tool.pytest_ast_impact]\nstrict_init_ancestors = 'true'\n", "strict_init_ancestors"),
+        ("[tool.pytest_ast_impact]\nstrict_init_ancestors = 1\n", "strict_init_ancestors"),
+        ("[tool.pytest_ast_impact]\ntest_file_globs = 'test_*.py'\n", "test_file_globs"),
+        ("[tool.pytest_ast_impact]\ntest_file_globs = [123]\n", "test_file_globs"),
+    ],
+)
+def test_load_config_v03_validation_errors(tmp_path: Path, toml_body: str, match: str) -> None:
+    (tmp_path / "pyproject.toml").write_text(toml_body, encoding="utf-8")
+    with pytest.raises(ConfigError, match=match):
+        load_config(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "globs", "expected"),
+    [
+        ("tests/test_auth.py", DEFAULT_TEST_FILE_GLOBS, True),
+        ("tests/unit/auth_test.py", DEFAULT_TEST_FILE_GLOBS, True),
+        ("tests/helpers.py", DEFAULT_TEST_FILE_GLOBS, False),
+        ("tests/fakes/fake_db.py", DEFAULT_TEST_FILE_GLOBS, False),
+        ("tests/conftest.py", DEFAULT_TEST_FILE_GLOBS, False),
+        ("tests/__init__.py", DEFAULT_TEST_FILE_GLOBS, False),
+        ("tests/test_notes.txt", DEFAULT_TEST_FILE_GLOBS, False),
+        ("tests/specs/check_api.py", ("tests/specs/**/*.py",), True),
+        ("tests/unit/check_api.py", ("tests/specs/**/*.py",), False),
+        ("tests/specs/conftest.py", ("tests/specs/**/*.py",), False),
+        ("tests/specs/__init__.py", ("tests/specs/**/*.py",), False),
+    ],
+)
+def test_is_test_file(
+    tmp_path: Path,
+    rel_path: str,
+    globs: tuple[str, ...],
+    expected: bool,
+) -> None:
+    candidate = tmp_path / rel_path
+    assert is_test_file(candidate, tmp_path, globs) is expected
+
+
+def test_impact_plan_unmatched_sync_configs() -> None:
+    default_plan = ImpactPlan(mode="filtered", base_ref="origin/main")
+    assert default_plan.unmatched_sync_configs == ()
+
+    plan = ImpactPlan(
+        mode="filtered",
+        base_ref="origin/main",
+        unmatched_sync_configs=("config/app.yaml", "config/extra.toml"),
+    )
+    assert plan.unmatched_sync_configs == ("config/app.yaml", "config/extra.toml")
+
+
+def test_resolve_extra_deps_filters_helpers_in_dir_and_glob_but_honors_explicit_file(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "tests" / "web" / "fakes").mkdir(parents=True)
+    web_test = (tmp_path / "tests" / "web" / "test_views.py").resolve()
+    web_suffix_test = (tmp_path / "tests" / "web" / "views_test.py").resolve()
+    web_helper = (tmp_path / "tests" / "web" / "helpers.py").resolve()
+    web_fake = (tmp_path / "tests" / "web" / "fakes" / "fake_db.py").resolve()
+    web_conftest = (tmp_path / "tests" / "web" / "conftest.py").resolve()
+    web_init = (tmp_path / "tests" / "web" / "__init__.py").resolve()
+    explicit_file = (tmp_path / "tests" / "web" / "custom_checks.py").resolve()
+
+    for path in (
+        web_test,
+        web_suffix_test,
+        web_helper,
+        web_fake,
+        web_conftest,
+        web_init,
+        explicit_file,
+    ):
+        path.write_text("# test fixture\n", encoding="utf-8")
+
+    changed = frozenset({(tmp_path / "config" / "routes.yaml").resolve()})
+
+    # Glob expansion skips non-test helper files
+    glob_cfg = PluginConfig(extra_deps={"config/routes.yaml": ("tests/web/**",)})
+    assert resolve_extra_deps(changed, tmp_path.resolve(), glob_cfg) == {
+        web_test,
+        web_suffix_test,
+    }
+
+    # Directory expansion skips non-test helper files
+    dir_cfg = PluginConfig(extra_deps={"config/routes.yaml": ("tests/web",)})
+    assert resolve_extra_deps(changed, tmp_path.resolve(), dir_cfg) == {
+        web_test,
+        web_suffix_test,
+    }
+
+    # Explicit single-file target path is still honored
+    explicit_cfg = PluginConfig(
+        extra_deps={"config/routes.yaml": ("tests/web/custom_checks.py",)},
+    )
+    assert resolve_extra_deps(changed, tmp_path.resolve(), explicit_cfg) == {explicit_file}
