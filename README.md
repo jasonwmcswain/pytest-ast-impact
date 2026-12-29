@@ -8,9 +8,9 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 
 <!-- METRICS-BADGES:START -->
-[![Coverage](https://img.shields.io/badge/coverage-90.3%25-brightgreen)](https://github.com/jasonwmcswain/pytest-ast-impact/actions/workflows/ci.yml)
+[![Coverage](https://img.shields.io/badge/coverage-90.0%25-brightgreen)](https://github.com/jasonwmcswain/pytest-ast-impact/actions/workflows/ci.yml)
 [![Pass Rate](https://img.shields.io/badge/pass%20rate-100%25-brightgreen)](https://github.com/jasonwmcswain/pytest-ast-impact/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-86%20passed-brightgreen)](https://github.com/jasonwmcswain/pytest-ast-impact/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/tests-342%20passed-brightgreen)](https://github.com/jasonwmcswain/pytest-ast-impact/actions/workflows/ci.yml)
 <!-- METRICS-BADGES:END -->
 [![Type Check](https://img.shields.io/badge/mypy-strict-blue)](https://github.com/jasonwmcswain/pytest-ast-impact/actions/workflows/ci.yml)
 [![Code Style & Security](https://img.shields.io/badge/ruff-lint%20%2B%20bandit-261230?logo=ruff)](https://github.com/jasonwmcswain/pytest-ast-impact/actions/workflows/ci.yml)
