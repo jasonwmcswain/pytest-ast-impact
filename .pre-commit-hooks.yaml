@@ -1,0 +1,6 @@
+- id: pytest-ast-impact-sync
+  name: Sync pytest-ast-impact DI bindings
+  entry: pytest-ast-impact-sync --check
+  language: python
+  pass_filenames: false
+  always_run: true

@@ -36,6 +36,9 @@ Issues = "https://github.com/jasonwmcswain/pytest-ast-impact/issues"
 [project.entry-points.pytest11]
 ast_impact = "pytest_ast_impact.plugin"
 
+[project.scripts]
+pytest-ast-impact-sync = "pytest_ast_impact.di.sync:main"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/pytest_ast_impact"]
 
