@@ -149,6 +149,7 @@ fallback_globs = [
 ```python
 SelectionMode = Literal["disabled", "filtered", "full_fallback"]
 
+
 @dataclass(frozen=True)
 class PluginConfig:
     base_ref: str = "origin/main"
@@ -163,6 +164,7 @@ class PluginConfig:
     fallback_globs: tuple[str, ...] = ()
     extra_deps: dict[str, tuple[str, ...]] = field(default_factory=dict)
     empty_exit_zero: bool = True
+
 
 @dataclass(frozen=True)
 class ImpactPlan:
