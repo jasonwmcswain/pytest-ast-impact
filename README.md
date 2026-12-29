@@ -101,13 +101,68 @@ fallback_globs = [
 
 [tool.pytest_ast_impact.extra_deps]
 "src/my_app/web/templates/**" = ["tests/web/**"]
+
+[tool.pytest_ast_impact.di]
+enabled = true
+adapters = ["auto"]
+extra_ignored_bases = []
+container_modules = []
+max_fanout_warn = 50
+bindings_file = ".ast-impact-bindings.toml"
+sync_config_globs = [
+    "config/**/*.toml",
+    "config/**/*.json",
+    "config/**/*.yaml",
+    "config/**/*.yml",
+    "config/**/*.ini",
+]
+sync_scanners = ["string_refs", "entry_points", "config_files"]
 ```
 
 When `--impacted-only` intentionally filters out all test files (e.g., a docs-only edit), `empty_exit_zero = true` converts pytest's exit code `5` (`NO_TESTS_COLLECTED`) to `0` (`OK`). Set `empty_exit_zero = false` to preserve native exit code `5`.
 
+## Dependency Injection (DI) Support
+
+`pytest-ast-impact` understands indirect dependency wiring through a **two-layer, purely static architecture** (zero runtime imports of user code):
+
+1. **Layer 1 — Pluggable AST DI Adapters** (enabled by default with `adapters = ["auto"]`):
+   - `subtype`: links concrete subclasses (`class PostgresRepo(UserRepo)`) back to their base/interface modules (ignoring common stdlib/framework bases like `abc.ABC`, `typing.Protocol`, `pydantic.BaseModel`).
+   - `fastapi`: tracks `Depends(...)`, `Security(...)`, and `app.dependency_overrides[orig] = override`.
+   - `dependency_injector`: tracks `providers.Factory/Singleton/...` registrations and `container.wire(...)`.
+   - `injector_punq`: tracks `binder.bind(...)`, `@provider`, and `container.register(...)` (including `container_modules` overrides).
+   - `pytest_plugins`: tracks `pytest_plugins = [...]` declarations in `conftest.py` and test files.
+   - **Third-party adapters:** Register custom adapters via the `pytest_ast_impact.di_adapters` Python entry-point group.
+
+2. **Layer 2 — Static Binding Sync (`pytest-ast-impact-sync` & `.ast-impact-bindings.toml`)**:
+   For dynamic string-based imports (`importlib.import_module(...)`, `pkgutil`, `entry_points`, or YAML/JSON/TOML/INI config files referencing Python modules), run the included static sync CLI to generate a deterministic `.ast-impact-bindings.toml` file:
+
+   ```bash
+   # Generate or update .ast-impact-bindings.toml
+   pytest-ast-impact-sync
+
+   # Preview changes and inspect discovered bindings without writing
+   pytest-ast-impact-sync --dry-run --explain
+
+   # Verify bindings are up to date in CI (exits 1 if stale or missing)
+   pytest-ast-impact-sync --check
+   ```
+
+   You can also enforce freshness automatically via `pre-commit` using the bundled `.pre-commit-hooks.yaml`:
+
+   ```yaml
+   repos:
+     - repo: https://github.com/jasonwmcswain/pytest-ast-impact
+       rev: v0.2.0
+       hooks:
+         - id: pytest-ast-impact-sync
+   ```
+
+Set `[tool.pytest_ast_impact.di] enabled = false` to disable both Layer 1 adapters and Layer 2 `.ast-impact-bindings.toml` loading (restoring pure import-graph v0.1.0 behavior). Any malformed bindings file, unknown adapter name, or adapter failure safely triggers `full_fallback` with a pytest warning.
+
 ## Documentation
 
-- **Formal Design Specification:** [docs/superpowers/specs/2026-12-28-pytest-ast-impact-design.md](docs/superpowers/specs/2026-12-28-pytest-ast-impact-design.md)
+- **Core Design Specification:** [docs/superpowers/specs/2026-12-28-pytest-ast-impact-design.md](docs/superpowers/specs/2026-12-28-pytest-ast-impact-design.md)
+- **DI Adapter Architecture Specification:** [docs/superpowers/specs/2026-12-28-di-adapter-architecture-design.md](docs/superpowers/specs/2026-12-28-di-adapter-architecture-design.md)
 - **Phased Roadmap:** [docs/ROADMAP.md](docs/ROADMAP.md)
 - **Implementation Plan:** [docs/superpowers/plans/2026-12-28-pytest-ast-impact.md](docs/superpowers/plans/2026-12-28-pytest-ast-impact.md)
 

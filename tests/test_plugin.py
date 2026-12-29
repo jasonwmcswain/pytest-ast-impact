@@ -571,3 +571,368 @@ def test_unused_test_helper_and_test_init_edit_exit_zero(pytester: pytest.Pytest
         "--impact-base-ref=main",
     )
     assert result.ret == pytest.ExitCode.OK
+
+
+def test_di_subtype_selection_explain_and_report_schema(pytester: pytest.Pytester) -> None:
+    repo = _create_monolith_repo(pytester.path)
+    _write(repo / "src" / "pkg" / "users" / "__init__.py", "")
+    _write(
+        repo / "src" / "pkg" / "users" / "interfaces.py",
+        "class UserRepo:\n    def get(self) -> str:\n        return 'base'\n",
+    )
+    _write(
+        repo / "src" / "pkg" / "users" / "postgres.py",
+        "from pkg.users.interfaces import UserRepo\n\n"
+        "class PostgresRepo(UserRepo):\n    def get(self) -> str:\n        return 'pg'\n",
+    )
+    _write(
+        repo / "tests" / "users" / "test_users.py",
+        "from pkg.users.interfaces import UserRepo\n\n"
+        "def test_user_repo_interface():\n    assert UserRepo().get() == 'base'\n",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add UserRepo interface and PostgresRepo impl")
+
+    # Modify only the implementation module (not imported directly by test_users.py)
+    _write(
+        repo / "src" / "pkg" / "users" / "postgres.py",
+        "from pkg.users.interfaces import UserRepo\n\n"
+        "class PostgresRepo(UserRepo):\n    def get(self) -> str:\n        return 'pg-v2'\n",
+    )
+    report_path = repo / "artifacts" / "di_report.json"
+
+    result = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+        "--impact-explain",
+        f"--impact-report={report_path}",
+    )
+    assert result.ret == pytest.ExitCode.OK
+    result.assert_outcomes(passed=1)
+    result.stdout.fnmatch_lines(
+        [
+            "*ast-impact explanation*",
+            "*di_enabled: True*",
+            "*di_adapters:*subtype*",
+            "*di_bindings_file_loaded: False*",
+            "*di_edges_used (1):*",
+            "*subtype: pkg.users.postgres -> pkg.users.interfaces*",
+            "*tests/users/test_users.py*",
+        ]
+    )
+
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    assert payload["mode"] == "filtered"
+    assert payload["changed_files"] == ["src/pkg/users/postgres.py"]
+    assert payload["selected_test_files"] == ["tests/users/test_users.py"]
+    assert "di" in payload
+    assert payload["di"]["enabled"] is True
+    assert "subtype" in payload["di"]["adapters"]
+    assert payload["di"]["bindings_file_loaded"] is False
+    assert payload["di"]["edges_indexed"] >= 1
+    assert payload["di"]["edges_traversed"] >= 1
+
+
+def test_di_fastapi_dependency_overrides_and_depends_end_to_end(
+    pytester: pytest.Pytester,
+) -> None:
+    repo = _create_monolith_repo(pytester.path)
+    _write(repo / "src" / "pkg" / "web" / "deps.py", "def get_db() -> str:\n    return 'prod'\n")
+    _write(
+        repo / "src" / "pkg" / "web" / "fake_deps.py",
+        "def get_fake_db() -> str:\n    return 'fake'\n",
+    )
+    _write(
+        repo / "src" / "pkg" / "web" / "overrides.py",
+        "from pkg.web.deps import get_db\n"
+        "from pkg.web.fake_deps import get_fake_db\n\n"
+        "class App:\n    dependency_overrides: dict[object, object] = {}\n\n"
+        "app = App()\n"
+        "app.dependency_overrides[get_db] = get_fake_db\n",
+    )
+    _write(
+        repo / "src" / "pkg" / "web" / "routes.py",
+        "from pkg.web.deps import get_db\n\n"
+        "def Depends(dep):\n    return dep\n\n"
+        "def endpoint(db=Depends(get_db)) -> str:\n    return db()\n",
+    )
+    _write(
+        repo / "tests" / "web" / "test_routes.py",
+        "from pkg.web.routes import endpoint\n\n"
+        "def test_endpoint():\n    assert endpoint() == 'prod'\n",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add fastapi-style Depends and dependency_overrides")
+
+    # Modify only the override provider module; test_routes.py does not import fake_deps.py
+    _write(
+        repo / "src" / "pkg" / "web" / "fake_deps.py",
+        "def get_fake_db() -> str:\n    return 'fake-v2'\n",
+    )
+
+    result = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+    )
+    assert result.ret == pytest.ExitCode.OK
+    result.assert_outcomes(passed=1)
+
+
+def test_di_pytest_plugins_in_subdir_conftest_selects_subdir_tests(
+    pytester: pytest.Pytester,
+) -> None:
+    from pytest_ast_impact.plugin import build_impact_plan
+
+    repo = _create_monolith_repo(pytester.path)
+    _write(
+        repo / "src" / "pkg" / "web" / "plugin_fixtures.py",
+        "import pytest\n\n@pytest.fixture\ndef custom_token() -> str:\n    return 'tok'\n",
+    )
+    _write(
+        repo / "tests" / "web" / "conftest.py",
+        'pytest_plugins = ["pkg.web.plugin_fixtures"]\n',
+    )
+    _write(
+        repo / "tests" / "web" / "test_via_plugin.py",
+        "def test_uses_plugin_fixture(custom_token: str) -> None:\n"
+        "    assert custom_token == 'tok'\n",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "register pytest_plugins in tests/web/conftest.py")
+
+    # Modify only the fixture plugin module (conftest.py itself is unchanged)
+    _write(
+        repo / "src" / "pkg" / "web" / "plugin_fixtures.py",
+        "import pytest\n\n@pytest.fixture\ndef custom_token() -> str:\n    return 'tok'\n# edit\n",
+    )
+
+    # Verify subdir conftest scoping in ImpactPlan (pytest 9 forbids non-top-level
+    # pytest_plugins at collection time, so we verify scoping via build_impact_plan)
+    plan, _, is_error = build_impact_plan(repo, base_ref_override="main")
+    assert is_error is False
+    assert plan.mode == "filtered"
+    assert plan.selected_test_files == frozenset(
+        {
+            (repo / "tests" / "web" / "test_b.py").resolve(),
+            (repo / "tests" / "web" / "test_via_plugin.py").resolve(),
+        }
+    )
+    assert plan.di is not None
+    assert any("pytest_plugins:" in edge for edge in plan.di.traversed_edges)
+
+    # Now move pytest_plugins to top-level conftest.py and verify full pytester execution
+    (repo / "tests" / "web" / "conftest.py").unlink()
+    _write(repo / "conftest.py", 'pytest_plugins = ["pkg.web.plugin_fixtures"]\n')
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "move pytest_plugins to top-level conftest.py")
+    _write(
+        repo / "src" / "pkg" / "web" / "plugin_fixtures.py",
+        "import pytest\n\n@pytest.fixture\ndef custom_token() -> str:\n    return 'tok'\n# v2\n",
+    )
+
+    result = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+    )
+    assert result.ret == pytest.ExitCode.OK
+    result.assert_outcomes(passed=4)
+
+
+def test_di_sync_bindings_file_selects_config_impacted_test(pytester: pytest.Pytester) -> None:
+    from pytest_ast_impact.di.sync import sync_bindings
+
+    repo = _create_monolith_repo(pytester.path)
+    _write(repo / "config" / "services.yaml", "cli_runner: pkg.cli.c\n")
+
+    code, _ = sync_bindings(repo)
+    assert code == 0
+    assert (repo / ".ast-impact-bindings.toml").is_file()
+
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add config/services.yaml and synced bindings")
+
+    # Modify non-Python config file mapped via Layer 2 .ast-impact-bindings.toml
+    _write(repo / "config" / "services.yaml", "cli_runner: pkg.cli.c\n# updated\n")
+    report_path = repo / "sync_report.json"
+
+    result = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+        f"--impact-report={report_path}",
+    )
+    assert result.ret == pytest.ExitCode.OK
+    result.assert_outcomes(passed=1)
+
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    assert payload["mode"] == "filtered"
+    assert payload["selected_test_files"] == ["tests/cli/test_c.py"]
+    assert payload["di"]["enabled"] is True
+    assert payload["di"]["bindings_file_loaded"] is True
+
+
+def test_malformed_bindings_file_triggers_full_fallback_with_warning(
+    pytester: pytest.Pytester,
+) -> None:
+    repo = _create_monolith_repo(pytester.path)
+    _write(repo / ".ast-impact-bindings.toml", "schema_version = 99\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "commit malformed bindings file")
+
+    _write(repo / "src" / "pkg" / "cli" / "c.py", "def run() -> int:\n    return 42\n# edit\n")
+    report_path = repo / "bad_bindings.json"
+
+    result = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+        f"--impact-report={report_path}",
+    )
+    assert result.ret == pytest.ExitCode.OK
+    result.assert_outcomes(passed=3)
+    result.stdout.fnmatch_lines(
+        [
+            "*ast-impact: full_fallback (*schema_version*",
+            "*pytest-ast-impact falling back to full suite*schema_version*",
+        ]
+    )
+
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    assert payload["mode"] == "full_fallback"
+    assert payload["selected_test_files"] is None
+    assert "schema_version" in payload["fallback_reason"]
+
+
+def test_unknown_di_adapter_triggers_full_fallback_with_warning(
+    pytester: pytest.Pytester,
+) -> None:
+    repo = _create_monolith_repo(
+        pytester.path,
+        extra_pyproject='[tool.pytest_ast_impact.di]\nadapters = ["does_not_exist"]',
+    )
+    _write(repo / "src" / "pkg" / "cli" / "c.py", "def run() -> int:\n    return 42\n# edit\n")
+
+    result = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+    )
+    assert result.ret == pytest.ExitCode.OK
+    result.assert_outcomes(passed=3)
+    result.stdout.fnmatch_lines(
+        [
+            "*ast-impact: full_fallback (*does_not_exist*",
+            "*pytest-ast-impact falling back to full suite*does_not_exist*",
+        ]
+    )
+
+
+def test_failing_di_adapter_error_triggers_full_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pytest_ast_impact.di import DIAdapterError
+    from pytest_ast_impact.plugin import build_impact_plan
+
+    repo = _create_monolith_repo(tmp_path / "failing-adapter")
+    _write(repo / "src" / "pkg" / "cli" / "c.py", "def run() -> int:\n    return 42\n# edit\n")
+
+    def _boom() -> dict[str, object]:
+        raise DIAdapterError("synthetic adapter crash")
+
+    monkeypatch.setattr("pytest_ast_impact.di.discover_adapters", _boom)
+
+    plan, _, is_error = build_impact_plan(repo, base_ref_override="main")
+    assert is_error is True
+    assert plan.mode == "full_fallback"
+    assert plan.fallback_reason is not None
+    assert "synthetic adapter crash" in plan.fallback_reason
+
+
+def test_di_enabled_false_disables_layer1_and_layer2(pytester: pytest.Pytester) -> None:
+    repo = _create_monolith_repo(
+        pytester.path,
+        extra_pyproject="[tool.pytest_ast_impact.di]\nenabled = false",
+    )
+    _write(repo / "src" / "pkg" / "users" / "__init__.py", "")
+    _write(
+        repo / "src" / "pkg" / "users" / "interfaces.py",
+        "class UserRepo:\n    def get(self) -> str:\n        return 'base'\n",
+    )
+    _write(
+        repo / "src" / "pkg" / "users" / "postgres.py",
+        "from pkg.users.interfaces import UserRepo\n\n"
+        "class PostgresRepo(UserRepo):\n    def get(self) -> str:\n        return 'pg'\n",
+    )
+    _write(
+        repo / "tests" / "users" / "test_users.py",
+        "from pkg.users.interfaces import UserRepo\n\n"
+        "def test_user_repo_interface():\n    assert UserRepo().get() == 'base'\n",
+    )
+    _write(
+        repo / ".ast-impact-bindings.toml",
+        "schema_version = 1\n\n[module_bindings]\n\n[file_deps]\n"
+        '"config/services.yaml" = ["pkg.cli.c"]\n',
+    )
+    _write(repo / "config" / "services.yaml", "cli_runner: pkg.cli.c\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add subtype impl and bindings with di.enabled=false")
+
+    # Modify both the subtype impl and the config file; neither should select tests when disabled
+    _write(
+        repo / "src" / "pkg" / "users" / "postgres.py",
+        "from pkg.users.interfaces import UserRepo\n\n"
+        "class PostgresRepo(UserRepo):\n    def get(self) -> str:\n        return 'pg-v2'\n",
+    )
+    _write(repo / "config" / "services.yaml", "cli_runner: pkg.cli.c\n# updated\n")
+    report_path = repo / "di_disabled.json"
+
+    result = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+        "--impact-explain",
+        f"--impact-report={report_path}",
+    )
+    assert result.ret == pytest.ExitCode.OK
+    result.stdout.fnmatch_lines(
+        [
+            "*ast-impact: filtered (0 test files*",
+            "*di_enabled: False*",
+        ]
+    )
+
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    assert payload["mode"] == "filtered"
+    assert payload["selected_test_files"] == []
+    assert payload["di"] == {
+        "enabled": False,
+        "adapters": [],
+        "bindings_file_loaded": False,
+        "edges_indexed": 0,
+        "edges_traversed": 0,
+    }

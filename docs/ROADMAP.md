@@ -4,7 +4,7 @@ This roadmap tracks the evolution of `pytest-ast-impact` from its v0.1.0 statele
 
 ---
 
-## v0.1.0 — Stateless Core Plugin (Current Milestone)
+## v0.1.0 — Stateless Core Plugin (Completed)
 
 **Theme:** Fast, zero-baseline, worktree-safe AST test selection with sound fail-safe fallbacks.
 
@@ -18,7 +18,20 @@ This roadmap tracks the evolution of `pytest-ast-impact` from its v0.1.0 statele
 
 ---
 
-## v0.2.0 — Modular Monolith Ergonomics & Parallel Execution
+## v0.2.0 — Pluggable DI Adapter Architecture & Static Binding Sync (Current Milestone)
+
+**Theme:** Close indirect Dependency Injection and dynamic-wiring recall gaps while remaining 100% static, stateless, and zero-dependency.
+
+- [x] Two-layer DI architecture specification (`docs/superpowers/specs/2026-12-28-di-adapter-architecture-design.md`)
+- [x] Core DI data models & configuration (`DIConfig`, `DIReportSummary`, `GeneratedBindings`, `DIAdapter`, `DIEdge`, `AnalysisContext`)
+- [x] Layer 1 built-in pure-AST adapters (`subtype`, `fastapi`, `dependency_injector`, `injector_punq`, `pytest_plugins`) with single-pass AST reuse
+- [x] Pluggable adapter registry with `pytest_ast_impact.di_adapters` `entry_points` discovery and fail-safe `DIAdapterError` fallback
+- [x] Layer 2 static binding sync CLI (`pytest-ast-impact-sync` with `--check`, `--dry-run`, `--explain`), deterministic `.ast-impact-bindings.toml` (`schema_version = 1`), static scanners (`string_refs`, `entry_points`, `config_files`), and `.pre-commit-hooks.yaml`
+- [x] Plugin integration: DI edges in `--impact-explain`, `"di"` summary in `--impact-report` JSON, `[tool.pytest_ast_impact.di] enabled = false` kill switch, and fail-safe fallback on malformed bindings or adapter errors
+
+---
+
+## v0.3.0 — Modular Monolith Ergonomics & Parallel Execution
 
 **Theme:** Reduce unnecessary full-suite fallbacks and support real-world monolith test runners.
 
@@ -30,7 +43,7 @@ This roadmap tracks the evolution of `pytest-ast-impact` from its v0.1.0 statele
 
 ---
 
-## v0.3.0 — Precision & Large-Scale Performance
+## v0.4.0 — Precision & Large-Scale Performance
 
 **Theme:** Higher precision on shared core modules and sub-second selection at 50k+ files.
 
@@ -41,11 +54,11 @@ This roadmap tracks the evolution of `pytest-ast-impact` from its v0.1.0 statele
 
 ---
 
-## v0.4.0 — Ecosystem, CI & Hybrid RTS
+## v0.5.0 — Ecosystem, CI & Hybrid RTS
 
 **Theme:** Production packaging, CI integrations, and optional hybrid coverage bridges.
 
 - **PyPI release pipeline:** Automated wheel/sdist builds, `pytest` compatibility matrix (Python 3.11–3.13, pytest 7/8/9), and release notes.
 - **CI integration guides & GitHub Actions examples:** Drop-in workflows pairing fast PR/worktree `--impacted-only` runs with full-suite merge queues.
-- **Dynamic import / plugin registration adapters:** Optional rule packs for Django (`INSTALLED_APPS`, URLconfs), FastAPI routers, and `entry_points`.
+- **Framework adapter packs:** Expanded third-party rule packs for Django (`INSTALLED_APPS`, URLconfs), Celery tasks, and plugin registries.
 - **Hybrid coverage bridge (optional `blasttest` / `coverage.py` export):** Allow merging an optional read-only CI coverage map with live worktree AST analysis for teams needing dynamic-import recall without local `.testmondata` mutation.

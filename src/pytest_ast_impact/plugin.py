@@ -12,14 +12,17 @@ import pytest
 from pytest_ast_impact.config import (
     DEFAULT_BASE_REF,
     ConfigError,
+    DIReportSummary,
     ImpactPlan,
     PluginConfig,
     find_fallback_reason,
     load_config,
+    load_generated_bindings,
     resolve_extra_deps,
 )
+from pytest_ast_impact.di import DIAdapterError
 from pytest_ast_impact.git_diff import GitDiffError, get_changed_files, get_worktree_root
-from pytest_ast_impact.graph import find_affected_test_files
+from pytest_ast_impact.graph import analyze_impact_graph
 
 PLAN_KEY = pytest.StashKey[ImpactPlan]()
 CONFIG_KEY = pytest.StashKey[PluginConfig]()
@@ -110,18 +113,42 @@ def build_impact_plan(
             selected_test_files=frozenset(),
             fallback_reason=None,
             analysis_ms=_elapsed_ms(start),
+            di=DIReportSummary(
+                enabled=plugin_cfg.di.enabled,
+                adapters=(),
+                bindings_file_loaded=False,
+                edges_indexed=0,
+                edges_traversed=0,
+            ),
         )
         return plan, plugin_cfg, False
 
     src_roots = [(worktree_root / r).resolve() for r in plugin_cfg.src_roots]
     test_roots = [(worktree_root / r).resolve() for r in plugin_cfg.test_roots]
 
-    ast_selected = find_affected_test_files(
-        changed_files=changed_files,
-        worktree_root=worktree_root,
-        src_roots=src_roots,
-        test_roots=test_roots,
-    )
+    try:
+        generated_bindings, bindings_loaded = load_generated_bindings(worktree_root, plugin_cfg.di)
+        ast_selected, di_summary = analyze_impact_graph(
+            changed_files=changed_files,
+            worktree_root=worktree_root,
+            src_roots=src_roots,
+            test_roots=test_roots,
+            di_cfg=plugin_cfg.di,
+            generated_bindings=generated_bindings,
+            bindings_file_loaded=bindings_loaded,
+        )
+    except (ConfigError, DIAdapterError) as exc:
+        plan = ImpactPlan(
+            mode="full_fallback",
+            base_ref=effective_base_ref,
+            worktree_root=worktree_root,
+            changed_files=changed_files,
+            selected_test_files=None,
+            fallback_reason=str(exc),
+            analysis_ms=_elapsed_ms(start),
+        )
+        return plan, plugin_cfg, True
+
     extra_selected = resolve_extra_deps(changed_files, worktree_root, plugin_cfg)
     selected = frozenset(ast_selected | extra_selected)
 
@@ -133,6 +160,7 @@ def build_impact_plan(
         selected_test_files=selected,
         fallback_reason=None,
         analysis_ms=_elapsed_ms(start),
+        di=di_summary,
     )
     return plan, plugin_cfg, False
 
@@ -145,7 +173,7 @@ def serialize_report(plan: ImpactPlan) -> dict[str, Any]:
         if plan.selected_test_files is not None
         else None
     )
-    return {
+    payload: dict[str, Any] = {
         "mode": plan.mode,
         "base_ref": plan.base_ref,
         "worktree_root": str(plan.worktree_root) if plan.worktree_root is not None else None,
@@ -158,6 +186,15 @@ def serialize_report(plan: ImpactPlan) -> dict[str, Any]:
             "analysis_ms": plan.analysis_ms,
         },
     }
+    if plan.di is not None:
+        payload["di"] = {
+            "enabled": plan.di.enabled,
+            "adapters": list(plan.di.adapters),
+            "bindings_file_loaded": plan.di.bindings_file_loaded,
+            "edges_indexed": plan.di.edges_indexed,
+            "edges_traversed": plan.di.edges_traversed,
+        }
+    return payload
 
 
 def _store_state(config: pytest.Config, plan: ImpactPlan, plugin_cfg: PluginConfig) -> None:
@@ -282,6 +319,17 @@ def pytest_terminal_summary(
         terminalreporter.write_line(f"worktree_root: {plan.worktree_root}")
     if plan.fallback_reason is not None:
         terminalreporter.write_line(f"fallback_reason: {plan.fallback_reason}")
+
+    if plan.di is not None:
+        terminalreporter.write_line(f"di_enabled: {plan.di.enabled}")
+        if plan.di.enabled:
+            adapters_str = ", ".join(plan.di.adapters) or "(none)"
+            terminalreporter.write_line(f"di_adapters: {adapters_str}")
+            terminalreporter.write_line(f"di_bindings_file_loaded: {plan.di.bindings_file_loaded}")
+        if plan.di.traversed_edges:
+            terminalreporter.write_line(f"di_edges_used ({len(plan.di.traversed_edges)}):")
+            for edge_str in plan.di.traversed_edges:
+                terminalreporter.write_line(f"  - {edge_str}")
 
     changed = sorted(_relative_posix(p, plan.worktree_root) for p in plan.changed_files)
     terminalreporter.write_line(f"changed_files ({len(changed)}):")
