@@ -5,7 +5,9 @@ from pathlib import Path
 
 import pytest
 
+from pytest_ast_impact.config import BoundariesConfig, HubStat, TraceStep
 from pytest_ast_impact.graph import (
+    analyze_impact_graph_detailed,
     extract_imports,
     find_affected_test_files,
     path_to_module,
@@ -520,3 +522,353 @@ def test_direct_edit_to_test_package_init_selects_subpackage_consumers(tmp_path:
         test_roots=[tests],
     )
     assert affected == frozenset({test_login})
+
+
+def test_symbol_scoping_through_composition_root_and_top_level_failsafe(tmp_path: Path) -> None:
+    """AC 3 & AC 4: Body-only edit narrows through container; top-level edit or flag falls back."""
+    root = tmp_path.resolve()
+    src = root / "src"
+    tests = root / "tests"
+
+    _write(src / "pkg" / "__init__.py", "")
+    _write(src / "pkg" / "dashboard" / "__init__.py", "")
+    deps_py = _write(
+        src / "pkg" / "dashboard" / "deps.py",
+        (
+            "DEFAULT_TITLE = 'home'\n"  # line 1
+            "class DashboardDeps:\n"  # line 2
+            "    def get_title(self) -> str:\n"  # line 3
+            "        return DEFAULT_TITLE\n"  # line 4 (method body)
+            "\n"  # line 5
+            "def unrelated_helper() -> int:\n"  # line 6
+            "    return 42\n"  # line 7
+        ),
+    )
+    _write(src / "pkg" / "composition" / "__init__.py", "")
+    _write(
+        src / "pkg" / "composition" / "container.py",
+        (
+            "from pkg.dashboard.deps import DashboardDeps\n"
+            "\n"
+            "def build_fastapi_app():\n"
+            "    return DashboardDeps().get_title()\n"
+            "\n"
+            "def build_config_source():\n"
+            "    return {'env': 'prod'}\n"
+        ),
+    )
+
+    test_app = _write(
+        tests / "dashboard" / "test_app.py",
+        "from pkg.composition.container import build_fastapi_app\n",
+    )
+    test_validate = _write(
+        tests / "cli" / "test_validate.py",
+        "from pkg.composition.container import build_config_source\n",
+    )
+
+    # AC 3: Body-only edit to DashboardDeps.get_title (line 4) taints build_fastapi_app only.
+    scoped = analyze_impact_graph_detailed(
+        changed_files=frozenset({deps_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        changed_lines={deps_py: frozenset({4})},
+        symbol_level_diff=True,
+    )
+    assert scoped.affected_tests == frozenset({test_app})
+    assert "tests/dashboard/test_app.py" in scoped.traces
+    trace = scoped.traces["tests/dashboard/test_app.py"]
+    assert trace == (
+        TraceStep(
+            source="pkg.dashboard.deps",
+            target="pkg.composition.container",
+            edge_kind="import",
+            detail="DashboardDeps, build_fastapi_app",
+        ),
+        TraceStep(
+            source="pkg.composition.container",
+            target="tests/dashboard/test_app.py",
+            edge_kind="import",
+            detail="build_fastapi_app",
+        ),
+    )
+
+    # AC 4a: Top-level edit (line 1) falls back to whole-module dirty -> selects both tests.
+    top_level = analyze_impact_graph_detailed(
+        changed_files=frozenset({deps_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        changed_lines={deps_py: frozenset({1})},
+        symbol_level_diff=True,
+    )
+    assert top_level.affected_tests == frozenset({test_app, test_validate})
+
+    # AC 4b: symbol_level_diff=False disables narrowing -> selects both tests.
+    disabled = analyze_impact_graph_detailed(
+        changed_files=frozenset({deps_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        changed_lines={deps_py: frozenset({4})},
+        symbol_level_diff=False,
+    )
+    assert disabled.affected_tests == frozenset({test_app, test_validate})
+
+
+def test_facade_reexport_preservation_under_symbol_scoping(tmp_path: Path) -> None:
+    """Facade re-exporting an edited symbol preserves downstream recall while pruning others."""
+    root = tmp_path.resolve()
+    src = root / "src"
+    tests = root / "tests"
+
+    _write(src / "pkg" / "__init__.py", "")
+    deps_py = _write(
+        src / "pkg" / "deps.py",
+        (
+            "class DashboardDeps:\n"  # line 1
+            "    def title(self) -> str:\n"  # line 2
+            "        return 'ok'\n"  # line 3
+            "\n"  # line 4
+            "def other() -> int:\n"  # line 5
+            "    return 1\n"  # line 6
+        ),
+    )
+    _write(
+        src / "pkg" / "facade.py",
+        ("from pkg.deps import DashboardDeps as Deps\n\ndef unrelated() -> int:\n    return 0\n"),
+    )
+    test_deps = _write(tests / "test_facade_deps.py", "from pkg.facade import Deps\n")
+    _write(tests / "test_facade_unrelated.py", "from pkg.facade import unrelated\n")
+
+    result = analyze_impact_graph_detailed(
+        changed_files=frozenset({deps_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        changed_lines={deps_py: frozenset({3})},
+        symbol_level_diff=True,
+    )
+    assert result.affected_tests == frozenset({test_deps})
+
+
+def test_lazy_import_scoping_and_boundaries(tmp_path: Path) -> None:
+    """AC 5 & AC 7: Lazy import scoping isolates unrelated funcs; boundaries isolate dispatchers."""
+    root = tmp_path.resolve()
+    src = root / "src"
+    tests = root / "tests"
+
+    _write(src / "pkg" / "__init__.py", "")
+    _write(src / "pkg" / "composition" / "__init__.py", "")
+    container_py = _write(
+        src / "pkg" / "composition" / "container.py",
+        (
+            "def build_fastapi_app() -> str:\n"  # line 1
+            "    return 'app'\n"  # line 2
+        ),
+    )
+    _write(src / "pkg" / "cli" / "__init__.py", "")
+    serve_py = _write(
+        src / "pkg" / "cli" / "serve.py",
+        (
+            "def run_serve() -> str:\n"
+            "    import pkg.composition.container as container\n"
+            "    return container.build_fastapi_app()\n"
+            "\n"
+            "def format_version() -> str:\n"
+            "    return '1.0.0'\n"
+        ),
+    )
+    _write(
+        src / "pkg" / "cli" / "entrypoint.py",
+        "from pkg.cli.serve import run_serve\ndef main(): return run_serve()\n",
+    )
+
+    test_serve = _write(tests / "cli" / "test_serve.py", "from pkg.cli.serve import run_serve\n")
+    _write(tests / "cli" / "test_version.py", "from pkg.cli.serve import format_version\n")
+    test_entry = _write(tests / "cli" / "test_entry.py", "from pkg.cli.entrypoint import main\n")
+
+    # AC 5: Body-only edit to container.build_fastapi_app selects run_serve & entrypoint,
+    # NOT test_version (`from pkg.cli.serve import format_version`).
+    scoped = analyze_impact_graph_detailed(
+        changed_files=frozenset({container_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        changed_lines={container_py: frozenset({2})},
+        symbol_level_diff=True,
+    )
+    assert scoped.affected_tests == frozenset({test_serve, test_entry})
+    serve_trace = scoped.traces["tests/cli/test_serve.py"]
+    assert serve_trace[0].edge_kind == "lazy_import"
+    assert serve_trace[0].target == "pkg.cli.serve"
+
+    # AC 7a: ignore_lazy_imports_in skips function-local lazy imports inside cli/serve.py.
+    ignored_lazy = analyze_impact_graph_detailed(
+        changed_files=frozenset({container_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        boundaries=BoundariesConfig(ignore_lazy_imports_in=("src/pkg/cli/serve.py",)),
+    )
+    assert ignored_lazy.affected_tests == frozenset()
+
+    # AC 7b: stop_traversal_globs stops outbound src->src from serve.py while keeping direct tests.
+    stopped = analyze_impact_graph_detailed(
+        changed_files=frozenset({container_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        changed_lines={container_py: frozenset({2})},
+        boundaries=BoundariesConfig(stop_traversal_globs=("src/pkg/cli/serve.py",)),
+    )
+    assert stopped.affected_tests == frozenset({test_serve})
+
+    # Directly editing serve.py itself still propagates through stop_traversal_globs.
+    direct_serve = analyze_impact_graph_detailed(
+        changed_files=frozenset({serve_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        boundaries=BoundariesConfig(stop_traversal_globs=("src/pkg/cli/serve.py",)),
+    )
+    assert test_serve in direct_serve.affected_tests
+    assert test_entry in direct_serve.affected_tests
+
+
+def test_provenance_traces_and_top_three_fanout_hubs(tmp_path: Path) -> None:
+    """AC 6: Shortest-path traces and top 3 intermediate fan-out hubs sorted by (-count, node)."""
+    root = tmp_path.resolve()
+    src = root / "src"
+    tests = root / "tests"
+
+    _write(src / "pkg" / "__init__.py", "")
+    core_py = _write(src / "pkg" / "core.py", "VAL = 1\n")
+    _write(src / "pkg" / "hub_a.py", "from pkg.core import VAL\n")
+    _write(src / "pkg" / "hub_b.py", "from pkg.core import VAL\n")
+    _write(src / "pkg" / "hub_c.py", "from pkg.core import VAL\n")
+    _write(src / "pkg" / "hub_d.py", "from pkg.core import VAL\n")
+
+    # hub_a -> 4 tests, hub_b -> 3 tests, hub_c -> 2 tests, hub_d -> 1 test
+    for idx in range(4):
+        _write(tests / f"test_a{idx}.py", "import pkg.hub_a\n")
+    for idx in range(3):
+        _write(tests / f"test_b{idx}.py", "import pkg.hub_b\n")
+    for idx in range(2):
+        _write(tests / f"test_c{idx}.py", "import pkg.hub_c\n")
+    _write(tests / "test_d0.py", "import pkg.hub_d\n")
+    direct_test = _write(tests / "test_direct.py", "def test_ok(): assert True\n")
+
+    result = analyze_impact_graph_detailed(
+        changed_files=frozenset({core_py, direct_test}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+    )
+    assert len(result.affected_tests) == 11
+    assert result.top_hubs == (
+        HubStat(node="pkg.hub_a", count=4, edge_kind="import"),
+        HubStat(node="pkg.hub_b", count=3, edge_kind="import"),
+        HubStat(node="pkg.hub_c", count=2, edge_kind="import"),
+    )
+    assert result.traces["tests/test_direct.py"] == (
+        TraceStep(
+            source="tests/test_direct.py",
+            target="tests/test_direct.py",
+            edge_kind="direct_change",
+            detail="",
+        ),
+    )
+    assert result.traces["tests/test_a0.py"] == (
+        TraceStep(source="pkg.core", target="pkg.hub_a", edge_kind="import", detail=""),
+        TraceStep(source="pkg.hub_a", target="tests/test_a0.py", edge_kind="import", detail=""),
+    )
+
+
+def test_intra_module_helper_edit_expands_to_public_callers_and_top_level(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    src = root / "src"
+    tests = root / "tests"
+
+    _write(src / "pkg" / "__init__.py", "")
+    service_py = _write(
+        src / "pkg" / "service.py",
+        "def _validate(x: int) -> bool:\n"
+        "    return x >= 0\n"
+        "\n"
+        "def process(x: int) -> bool:\n"
+        "    return _validate(x)\n"
+        "\n"
+        "def unrelated() -> int:\n"
+        "    return 1\n",
+    )
+    test_process = _write(
+        tests / "test_service.py",
+        "from pkg.service import process\n\ndef test_p(): assert process(0)\n",
+    )
+    test_unrelated = _write(
+        tests / "test_unrelated.py",
+        "from pkg.service import unrelated\n\ndef test_u(): assert unrelated() == 1\n",
+    )
+
+    result = analyze_impact_graph_detailed(
+        changed_files=frozenset({service_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        changed_lines={service_py: frozenset({2})},
+        symbol_level_diff=True,
+    )
+    assert result.affected_tests == frozenset({test_process})
+    assert test_unrelated not in result.affected_tests
+
+    # When a top-level statement calls `_validate`, editing `_validate` taints module import
+    # ("*") and must fall back to whole-module dirty so `test_unrelated` is also selected.
+    _write(
+        service_py,
+        "def _validate(x: int) -> bool:\n"
+        "    return x >= 0\n"
+        "\n"
+        "DEFAULT_OK = _validate(1)\n"
+        "\n"
+        "def process(x: int) -> bool:\n"
+        "    return _validate(x)\n"
+        "\n"
+        "def unrelated() -> int:\n"
+        "    return 1\n",
+    )
+    result_top = analyze_impact_graph_detailed(
+        changed_files=frozenset({service_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        changed_lines={service_py: frozenset({2})},
+        symbol_level_diff=True,
+    )
+    assert result_top.affected_tests == frozenset({test_process, test_unrelated})
+
+
+def test_pure_deletion_immediately_after_function_falls_back_to_whole_module(
+    tmp_path: Path,
+) -> None:
+    import ast
+
+    from pytest_ast_impact.git_diff import parse_unified_diff_hunks
+    from pytest_ast_impact.symbols import map_changed_lines_to_symbols
+
+    # After deleting `def bar(): return 2` (lines 3-5), git diff -U0 emits `@@ -3,3 +2,0 @@`
+    diff_text = (
+        "diff --git a/src/pkg/mod.py b/src/pkg/mod.py\n"
+        "--- a/src/pkg/mod.py\n"
+        "+++ b/src/pkg/mod.py\n"
+        "@@ -3,3 +2,0 @@\n"
+        "-\n"
+        "-def bar():\n"
+        "-    return 2\n"
+    )
+    hunks = parse_unified_diff_hunks(diff_text)
+    changed_lines = hunks["src/pkg/mod.py"]
+    new_tree = ast.parse("def foo():\n    return 1\n")
+    # Must NOT narrow to {"foo"} — deleting a top-level def must return None (whole-module dirty)
+    assert map_changed_lines_to_symbols(new_tree, changed_lines) is None

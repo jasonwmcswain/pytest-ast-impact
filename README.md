@@ -64,10 +64,13 @@ pytest --impacted-only
 # Override the base ref (e.g. local branch or release branch)
 pytest --impacted-only --impact-base-ref=main
 
-# Preview selected tests with explanation without running them
+# Preview selected tests with explanation and top fan-out hubs without running them
 pytest --impacted-only --collect-only --impact-explain
 
-# Emit a JSON impact report
+# Inspect the shortest dependency trace explaining why a specific test file was selected
+pytest --impacted-only --collect-only --impact-trace=tests/web/test_b.py
+
+# Emit a JSON impact report (including top_hubs and traces)
 pytest --impacted-only --impact-report=artifacts/impact.json
 ```
 
@@ -77,8 +80,9 @@ pytest --impacted-only --impact-report=artifacts/impact.json
 | :--- | :--- | :--- |
 | `--impacted-only` | `False` | Enable stateless AST-based test filtering. |
 | `--impact-base-ref` | `origin/main` (or `pyproject.toml` `base_ref`) | Git ref used to compute `git merge-base HEAD <ref>`. |
-| `--impact-report` | `None` | Write a JSON summary of changed files, selected tests, and fallback reasons. |
-| `--impact-explain` | `False` | Print a terminal summary of changed files, selected tests, and fallback reasons. |
+| `--impact-report` | `None` | Write a JSON summary of changed files, selected tests, `top_hubs`, `traces`, and fallback reasons. |
+| `--impact-explain` | `False` | Print a terminal summary of changed files, selected tests, `top_fanout_hubs`, and fallback reasons. |
+| `--impact-trace` | `None` | Print the shortest dependency trace explaining why a specific test file (exact path or suffix) was selected. |
 
 ## Configuration (`pyproject.toml`)
 
@@ -90,6 +94,7 @@ test_roots = ["tests"]
 test_file_globs = ["test_*.py", "*_test.py"]
 empty_exit_zero = true
 strict_init_ancestors = false
+symbol_level_diff = true
 global_invalidators = [
     "pyproject.toml",
     "poetry.lock",
@@ -107,6 +112,8 @@ fallback_globs = [
 [tool.pytest_ast_impact.di]
 enabled = true
 adapters = ["auto"]
+subtype_propagation = "direct"
+prune_sibling_subtypes = true
 extra_ignored_bases = []
 container_modules = []
 max_fanout_warn = 50
@@ -119,11 +126,19 @@ sync_config_globs = [
     "config/**/*.ini",
 ]
 sync_scanners = ["string_refs", "entry_points", "config_files"]
+
+[tool.pytest_ast_impact.boundaries]
+stop_traversal_globs = []
+ignore_lazy_imports_in = []
 ```
 
 - **`empty_exit_zero`** (`true` by default): When `--impacted-only` intentionally filters out all test files (e.g., a docs-only edit), converts pytest's exit code `5` (`NO_TESTS_COLLECTED`) to `0` (`OK`). Set `empty_exit_zero = false` to preserve native exit code `5`.
 - **`test_file_globs`** (`["test_*.py", "*_test.py"]` by default): Basename or worktree-relative glob patterns identifying actual test modules under `test_roots`. Non-test helper modules (`tests/fakes/*.py`, `tests/helpers.py`, `tests/support.py`) remain in the dependency graph so edits propagate transitively to importing tests, while only files matching `test_file_globs` are reported in `selected_test_files`.
 - **`strict_init_ancestors`** (`false` by default): Controls parent-package ancestor pruning for package `__init__.py` files (see [Barrel `__init__.py` Precision & Ancestor Pruning](#barrel-__init__py-precision--ancestor-pruning)). Set `strict_init_ancestors = true` to restore unconditional parent-package prefix edges.
+- **`symbol_level_diff`** (`true` by default): Parses `git diff --no-renames -U0` hunks to map body-only edits inside top-level functions and class methods to their owning symbols and propagates them through intra-module symbol dependency graphs (distinguishing top-level imports from function-local lazy imports). Any top-level/structural edit (imports, decorators, signatures, base classes, class-body fields, module globals, new/deleted files) automatically falls back to whole-module dirty (`"*"`) for 100% import-time crash recall. Set `symbol_level_diff = false` for coarse module-level traversal.
+- **`[tool.pytest_ast_impact.boundaries]`** (empty by default = 100% sound): Optional escape hatch for multi-command CLI dispatchers or composition hubs:
+  - `stop_traversal_globs`: Stops outbound `src -> src` and DI propagation from matching modules when not directly modified, while still selecting direct tests importing that module.
+  - `ignore_lazy_imports_in`: Ignores function-local (`def` / `async def`) lazy imports inside matching dispatcher modules.
 
 ## Barrel `__init__.py` Precision & Ancestor Pruning
 
@@ -136,12 +151,22 @@ Large Python modular monoliths commonly re-export unrelated public symbols from 
   - Any `__init__.py` containing top-level executable side effects (e.g., plugin registration calls, router wiring, or loops) automatically preserves ancestor propagation.
   - Setting `strict_init_ancestors = true` restores unconditional parent-package prefix propagation globally.
 
+## Provenance Tracing (`--impact-trace`) & Top Fan-Out Hubs
+
+To audit why a test was selected or identify high-fanout hub modules:
+
+- **`--impact-trace=<test_path>`** prints the exact shortest dependency chain (matching an exact worktree-relative POSIX path or unique suffix such as `test_validate.py`) in an `ast-impact trace` terminal section — with or without `--impact-explain`.
+- **`--impact-explain`** includes a `top_fanout_hubs:` summary listing the top 3 intermediate modules/DI edges by downstream selected test count.
+- **`--impact-report=<path>`** populates `"top_hubs"` and `"traces"` in the JSON output while preserving all v0.1–v0.3 keys.
+
 ## Dependency Injection (DI) Support
 
 `pytest-ast-impact` understands indirect dependency wiring through a **two-layer, purely static architecture** (zero runtime imports of user code):
 
 1. **Layer 1 — Pluggable AST DI Adapters** (enabled by default with `adapters = ["auto"]`):
    - `subtype`: links concrete subclasses (`class PostgresRepo(UserRepo)`) back to their base/interface modules (ignoring common stdlib/framework bases like `abc.ABC`, `typing.Protocol`, `pydantic.BaseModel`).
+     - **`di.subtype_propagation`** (`"direct"` by default; `"direct" | "transitive" | "off"`): Under `"direct"`, `subtype` edges fire only when the subclass module itself is directly modified (preventing composition roots from collapsing unrelated protocols into BFS).
+     - **`di.prune_sibling_subtypes`** (`true` by default): Prevents protocol modules reached solely via a `subtype` edge from boomeranging into sibling implementation modules whose only AST usage of that protocol is defining another subclass, while still selecting all real consumers and conformance tests.
    - `fastapi`: tracks `Depends(...)`, `Security(...)`, and `app.dependency_overrides[orig] = override`.
    - `dependency_injector`: tracks `providers.Factory/Singleton/...` registrations and `container.wire(...)`.
    - `injector_punq`: tracks `binder.bind(...)` and `container.register(...)` (including `container_modules` overrides).
@@ -167,7 +192,7 @@ Large Python modular monoliths commonly re-export unrelated public symbols from 
    ```yaml
    repos:
      - repo: https://github.com/jasonwmcswain/pytest-ast-impact
-       rev: v0.3.0
+       rev: v0.4.0
        hooks:
          - id: pytest-ast-impact-sync
    ```
@@ -182,6 +207,7 @@ Set `[tool.pytest_ast_impact.di] enabled = false` to disable both Layer 1 adapte
 - **Core Design Specification (v0.1.0):** [docs/superpowers/specs/2026-12-28-pytest-ast-impact-design.md](docs/superpowers/specs/2026-12-28-pytest-ast-impact-design.md)
 - **DI Adapter Architecture Specification (v0.2.0):** [docs/superpowers/specs/2026-12-28-di-adapter-architecture-design.md](docs/superpowers/specs/2026-12-28-di-adapter-architecture-design.md)
 - **Barrel Precision, Ancestor Pruning & Diagnostics Specification (v0.3.0):** [docs/superpowers/specs/2026-12-28-v03-precision-improvements-design.md](docs/superpowers/specs/2026-12-28-v03-precision-improvements-design.md)
+- **Subtype DI Precision, Diff-Hunk Symbol Scoping, Provenance & Boundaries Specification (v0.4.0):** [docs/superpowers/specs/2026-12-29-v04-subtype-symbols-provenance-design.md](docs/superpowers/specs/2026-12-29-v04-subtype-symbols-provenance-design.md)
 - **Phased Roadmap:** [docs/ROADMAP.md](docs/ROADMAP.md)
 - **Implementation Plan:** [docs/superpowers/plans/2026-12-28-pytest-ast-impact.md](docs/superpowers/plans/2026-12-28-pytest-ast-impact.md)
 

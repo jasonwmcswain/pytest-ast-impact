@@ -10,11 +10,15 @@ from pytest_ast_impact.config import (
     DEFAULT_SYNC_CONFIG_GLOBS,
     DEFAULT_SYNC_SCANNERS,
     DEFAULT_TEST_FILE_GLOBS,
+    BoundariesConfig,
     ConfigError,
     DIConfig,
     DIReportSummary,
+    HubStat,
     ImpactPlan,
     PluginConfig,
+    SubtypePropagation,
+    TraceStep,
     find_fallback_reason,
     is_test_file,
     load_config,
@@ -432,3 +436,123 @@ def test_resolve_extra_deps_filters_helpers_in_dir_and_glob_but_honors_explicit_
         extra_deps={"config/routes.yaml": ("tests/web/custom_checks.py",)},
     )
     assert resolve_extra_deps(changed, tmp_path.resolve(), explicit_cfg) == {explicit_file}
+
+
+def test_load_config_v04_defaults(tmp_path: Path) -> None:
+    cfg = load_config(tmp_path)
+    assert cfg.symbol_level_diff is True
+    assert cfg.boundaries == BoundariesConfig()
+    assert cfg.boundaries.stop_traversal_globs == ()
+    assert cfg.boundaries.ignore_lazy_imports_in == ()
+    assert cfg.di.subtype_propagation == "direct"
+    assert cfg.di.prune_sibling_subtypes is True
+
+
+@pytest.mark.parametrize("mode", ["direct", "transitive", "off"])
+def test_load_config_parses_v04_subtype_propagation_modes(
+    tmp_path: Path,
+    mode: SubtypePropagation,
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        f"""
+[tool.pytest_ast_impact.di]
+subtype_propagation = "{mode}"
+""".strip(),
+        encoding="utf-8",
+    )
+    cfg = load_config(tmp_path)
+    assert cfg.di.subtype_propagation == mode
+
+
+def test_load_config_parses_v04_fields(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        """
+[tool.pytest_ast_impact]
+symbol_level_diff = false
+
+[tool.pytest_ast_impact.di]
+subtype_propagation = "transitive"
+prune_sibling_subtypes = false
+
+[tool.pytest_ast_impact.boundaries]
+stop_traversal_globs = ["src/pkg/cli/serve.py", "src/pkg/dispatch/**"]
+ignore_lazy_imports_in = ["src/pkg/cli/*.py"]
+""".strip(),
+        encoding="utf-8",
+    )
+
+    cfg = load_config(tmp_path)
+    assert cfg.symbol_level_diff is False
+    assert cfg.di.subtype_propagation == "transitive"
+    assert cfg.di.prune_sibling_subtypes is False
+    assert cfg.boundaries == BoundariesConfig(
+        stop_traversal_globs=("src/pkg/cli/serve.py", "src/pkg/dispatch/**"),
+        ignore_lazy_imports_in=("src/pkg/cli/*.py",),
+    )
+
+
+@pytest.mark.parametrize(
+    ("toml_body", "match"),
+    [
+        ("[tool.pytest_ast_impact]\nsymbol_level_diff = 'false'\n", "symbol_level_diff"),
+        ("[tool.pytest_ast_impact]\nsymbol_level_diff = 0\n", "symbol_level_diff"),
+        ("[tool.pytest_ast_impact.di]\nsubtype_propagation = 'always'\n", "subtype_propagation"),
+        ("[tool.pytest_ast_impact.di]\nsubtype_propagation = true\n", "subtype_propagation"),
+        ("[tool.pytest_ast_impact.di]\nprune_sibling_subtypes = 'no'\n", "prune_sibling_subtypes"),
+        ("[tool.pytest_ast_impact.di]\nprune_sibling_subtypes = 1\n", "prune_sibling_subtypes"),
+        ("[tool.pytest_ast_impact]\nboundaries = 'bad'\n", "boundaries"),
+        ("[tool.pytest_ast_impact]\nboundaries = []\n", "boundaries"),
+        (
+            "[tool.pytest_ast_impact.boundaries]\nstop_traversal_globs = 'src/a.py'\n",
+            "stop_traversal_globs",
+        ),
+        (
+            "[tool.pytest_ast_impact.boundaries]\nstop_traversal_globs = [123]\n",
+            "stop_traversal_globs",
+        ),
+        (
+            "[tool.pytest_ast_impact.boundaries]\nignore_lazy_imports_in = 'src/a.py'\n",
+            "ignore_lazy_imports_in",
+        ),
+        (
+            "[tool.pytest_ast_impact.boundaries]\nignore_lazy_imports_in = [true]\n",
+            "ignore_lazy_imports_in",
+        ),
+    ],
+)
+def test_load_config_v04_validation_errors(tmp_path: Path, toml_body: str, match: str) -> None:
+    (tmp_path / "pyproject.toml").write_text(toml_body, encoding="utf-8")
+    with pytest.raises(ConfigError, match=match):
+        load_config(tmp_path)
+
+
+def test_provenance_hub_and_impact_plan_v04_models() -> None:
+    step = TraceStep(
+        source="pkg.dashboard.deps",
+        target="pkg.composition.container",
+        edge_kind="import",
+        detail="build_fastapi_app",
+    )
+    step_default = TraceStep(
+        source="pkg.composition.container",
+        target="tests/test_web.py",
+        edge_kind="import",
+    )
+    assert step_default.detail == ""
+
+    hub = HubStat(node="pkg.composition.container", count=12, edge_kind="import")
+    hub_default = HubStat(node="pkg.cli.serve", count=5)
+    assert hub_default.edge_kind == ""
+
+    default_plan = ImpactPlan(mode="filtered", base_ref="origin/main")
+    assert default_plan.traces == {}
+    assert default_plan.top_hubs == ()
+
+    plan = ImpactPlan(
+        mode="filtered",
+        base_ref="origin/main",
+        traces={"tests/test_web.py": (step, step_default)},
+        top_hubs=(hub, hub_default),
+    )
+    assert plan.traces == {"tests/test_web.py": (step, step_default)}
+    assert plan.top_hubs == (hub, hub_default)
