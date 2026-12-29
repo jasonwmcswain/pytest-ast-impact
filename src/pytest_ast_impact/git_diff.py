@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -11,9 +12,12 @@ class GitDiffError(RuntimeError):
 
 
 def _run_git(args: list[str], cwd: Path | None) -> bytes:
+    git_exe = shutil.which("git")
+    if git_exe is None:
+        raise GitDiffError("git executable not found on PATH.")
     try:
-        proc = subprocess.run(
-            ["git", *args],
+        proc = subprocess.run(  # noqa: S603
+            [git_exe, *args],
             cwd=cwd,
             capture_output=True,
             check=False,
