@@ -509,7 +509,12 @@ def analyze_impact_graph(
 
     if di_enabled and di_cfg is not None and ctx is not None:
         active_adapters = resolve_active_adapters(di_cfg)
-        active_adapter_names = tuple(a.name for a in active_adapters)
+        active_adapter_names = tuple(
+            raw_name
+            if isinstance((raw_name := getattr(a, "name", None)), str) and raw_name
+            else type(a).__name__
+            for a in active_adapters
+        )
         all_di_edges = collect_di_edges(ctx, active_adapters)
         seen_edges: set[DIEdge] = set(all_di_edges)
 
@@ -557,6 +562,23 @@ def analyze_impact_graph(
                         provider,
                         adapters_str,
                         len(distinct_consumers),
+                        di_cfg.max_fanout_warn,
+                    )
+
+            target_adapters: dict[str, set[str]] = defaultdict(set)
+            for edge in all_di_edges:
+                if isinstance(edge.consumer, str):
+                    target_adapters[edge.consumer].add(edge.adapter)
+            for target_mod_name, adapters_set in sorted(target_adapters.items()):
+                target_fanout = len(reverse_graph.get(target_mod_name, ()))
+                if target_fanout > di_cfg.max_fanout_warn:
+                    logger.warning(
+                        "pytest-ast-impact: DI target '%s' (adapters: %s) fans out to %d "
+                        "importers (exceeds max_fanout_warn=%d); consider tuning "
+                        "extra_ignored_bases",
+                        target_mod_name,
+                        ", ".join(sorted(adapters_set)),
+                        target_fanout,
                         di_cfg.max_fanout_warn,
                     )
 

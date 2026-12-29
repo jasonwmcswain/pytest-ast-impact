@@ -49,9 +49,14 @@ def discover_adapters() -> dict[str, DIAdapter]:
         except Exception as exc:
             raise DIAdapterError(f"DI adapter '{ep.name}' failed to load: {exc}") from exc
 
-        if isinstance(loaded, type) or (
-            callable(loaded) and not callable(getattr(loaded, "extract_edges", None))
-        ):
+        try:
+            needs_init = isinstance(loaded, type) or (
+                callable(loaded) and not callable(getattr(loaded, "extract_edges", None))
+            )
+        except Exception as exc:
+            raise DIAdapterError(f"DI adapter '{ep.name}' failed to load: {exc}") from exc
+
+        if needs_init:
             try:
                 adapter_obj = loaded()
             except Exception as exc:
@@ -59,14 +64,31 @@ def discover_adapters() -> dict[str, DIAdapter]:
         else:
             adapter_obj = loaded
 
-        if not callable(getattr(adapter_obj, "extract_edges", None)):
+        try:
+            has_extract = callable(getattr(adapter_obj, "extract_edges", None))
+        except Exception as exc:
+            raise DIAdapterError(f"DI adapter '{ep.name}' failed to load: {exc}") from exc
+
+        if not has_extract:
             raise DIAdapterError(
                 f"DI adapter '{ep.name}' is invalid: missing callable extract_edges()"
             )
 
         adapter = cast(DIAdapter, adapter_obj)
-        adapter_name = getattr(adapter, "name", ep.name)
-        if adapter_name != ep.name:
+        try:
+            adapter_name = getattr(adapter, "name", ep.name)
+        except Exception as exc:
+            raise DIAdapterError(f"DI adapter '{ep.name}' failed to load: {exc}") from exc
+
+        if not isinstance(adapter_name, str) or not adapter_name:
+            logger.warning(
+                "DI adapter entry point '%s' has non-string adapter.name %r; "
+                "registering under '%s'.",
+                ep.name,
+                adapter_name,
+                ep.name,
+            )
+        elif adapter_name != ep.name:
             logger.warning(
                 "DI adapter entry point '%s' has mismatched adapter.name '%s'; "
                 "registering under '%s'.",

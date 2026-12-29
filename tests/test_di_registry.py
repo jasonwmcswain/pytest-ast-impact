@@ -379,3 +379,30 @@ def test_collect_di_edges_rejects_non_di_edge_items() -> None:
 
     with pytest.raises(DIAdapterError, match="DI adapter 'bad_yield' failed:"):
         collect_di_edges(_empty_ctx(), [BadYieldAdapter()])
+
+
+def test_discover_adapters_wraps_failing_properties_in_di_adapter_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class ExplodingExtractEdges:
+        @property
+        def extract_edges(self) -> Any:
+            raise RuntimeError("boom on extract_edges")
+
+    _patch_entry_points(
+        monkeypatch, [_FakeEntryPoint(name="exploding", value=ExplodingExtractEdges())]
+    )
+    with pytest.raises(DIAdapterError, match="exploding"):
+        discover_adapters()
+
+    class ExplodingName:
+        @property
+        def name(self) -> str:
+            raise RuntimeError("boom on name")
+
+        def extract_edges(self, ctx: AnalysisContext) -> Iterable[DIEdge]:
+            return ()
+
+    _patch_entry_points(monkeypatch, [_FakeEntryPoint(name="bad_name", value=ExplodingName())])
+    with pytest.raises(DIAdapterError, match="bad_name"):
+        discover_adapters()

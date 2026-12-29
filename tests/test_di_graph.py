@@ -520,3 +520,69 @@ def test_di_disabled_skips_adapters_and_generated_bindings(tmp_path: Path) -> No
     )
     assert affected_none == frozenset()
     assert summary_none is None
+
+
+def test_nameless_third_party_adapter_does_not_crash_analyze_impact_graph(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path.resolve()
+    src = root / "src"
+    tests = root / "tests"
+    a_py = _write(src / "pkg" / "a.py", "X = 1\n")
+    _write(tests / "test_a.py", "import pkg.a\n")
+
+    class NamelessAdapter:
+        def extract_edges(self, ctx: object) -> list[object]:
+            del ctx
+            return []
+
+    class _FakeEP:
+        name = "nameless"
+
+        def load(self) -> object:
+            return NamelessAdapter()
+
+    monkeypatch.setattr("importlib.metadata.entry_points", lambda *, group: [_FakeEP()])
+
+    _, summary = analyze_impact_graph(
+        changed_files=frozenset({a_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        di_cfg=DIConfig(enabled=True, adapters=("nameless",)),
+    )
+    assert summary is not None
+    assert summary.adapters == ("NamelessAdapter",)
+
+
+def test_max_fanout_warn_triggers_for_broad_subtype_base_class(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    root = tmp_path.resolve()
+    src = root / "src"
+    tests = root / "tests"
+
+    _write(src / "app" / "core" / "base.py", "class BaseEntity:\n    pass\n")
+    m0 = _write(
+        src / "app" / "models" / "m0.py",
+        "from app.core.base import BaseEntity\nclass M0(BaseEntity): pass\n",
+    )
+    for idx in range(1, 5):
+        _write(
+            src / "app" / "models" / f"m{idx}.py",
+            f"from app.core.base import BaseEntity\nclass M{idx}(BaseEntity): pass\n",
+        )
+    _write(tests / "test_base.py", "from app.core.base import BaseEntity\n")
+
+    with caplog.at_level(logging.WARNING):
+        analyze_impact_graph(
+            changed_files=frozenset({m0}),
+            worktree_root=root,
+            src_roots=[src],
+            test_roots=[tests],
+            di_cfg=DIConfig(enabled=True, adapters=("subtype",), max_fanout_warn=3),
+        )
+
+    assert any(
+        "app.core.base" in rec.message and "subtype" in rec.message for rec in caplog.records
+    )
