@@ -65,6 +65,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -104,13 +105,24 @@ jobs:
               --dry-run \
               --step-summary "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Commit updated README badges on main
+      - name: Open or update README badges PR
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if ! git diff --quiet README.md; then
+            BRANCH="chore/ci-readme-badges"
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git checkout -B "$BRANCH"
             git add README.md
-            git commit -m "chore(ci): update README test and coverage badges [skip ci]"
-            git push
+            git commit -m "chore(ci): update README test and coverage badges"
+            git push --force origin "$BRANCH"
+            if ! gh pr view "$BRANCH" --json url >/dev/null 2>&1; then
+              gh pr create \
+                --base main \
+                --head "$BRANCH" \
+                --title "chore(ci): update README test and coverage badges" \
+                --body "Automated update of README test and coverage badges from \`main\` CI run."
+            fi
           fi
