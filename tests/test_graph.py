@@ -111,12 +111,23 @@ def test_relative_imports_in_module_and_init(tmp_path: Path) -> None:
         test_roots=[tests],
     ) == frozenset({test_b})
 
-    # Relative `from . import sibling` in pkg/core/__init__.py resolves to pkg.core.sibling
+    # Relative `from . import sibling` in pkg/core/__init__.py resolves to pkg.core.sibling.
+    # By default (strict_init_ancestors=False), pkg.web.b (`from ..core import a`) is pruned
+    # from pkg.core because pkg/core/__init__.py has no top-level side effects.
     assert find_affected_test_files(
         changed_files=frozenset({sibling_py}),
         worktree_root=root,
         src_roots=[src],
         test_roots=[tests],
+    ) == frozenset({test_core_pkg})
+
+    # Opting into strict_init_ancestors=True restores unconditional parent-package propagation.
+    assert find_affected_test_files(
+        changed_files=frozenset({sibling_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        strict_init_ancestors=True,
     ) == frozenset({test_core_pkg, test_b})
 
 
@@ -287,3 +298,204 @@ def test_extract_imports_handles_utf8_bom_pep263_and_null_bytes(
     with caplog.at_level(logging.WARNING):
         assert extract_imports(null_file) == set()
     assert len(caplog.records) >= 1
+
+
+def test_barrel_and_ancestor_pruning_stagerail_scenario(tmp_path: Path) -> None:
+    """AC 1 & AC 4: Barrel re-exports isolate domains; strict_init_ancestors opts back in."""
+    root = tmp_path.resolve()
+    src = root / "src"
+    tests = root / "tests"
+
+    pkg_init = _write(
+        src / "pkg" / "__init__.py",
+        (
+            '"""Package barrel."""\n'
+            "from pkg.cli.main import main\n"
+            "from pkg.composition.container import build_container\n"
+            '__all__ = ["main", "build_container"]\n'
+        ),
+    )
+    _write(src / "pkg" / "cli" / "__init__.py", "")
+    validate_py = _write(src / "pkg" / "cli" / "validate.py", "def validate(): return True\n")
+    _write(
+        src / "pkg" / "cli" / "main.py",
+        "from pkg.cli.validate import validate\ndef main(): return validate()\n",
+    )
+    _write(src / "pkg" / "composition" / "__init__.py", "")
+    _write(src / "pkg" / "composition" / "container.py", "def build_container(): return {}\n")
+    _write(src / "pkg" / "orchestration" / "__init__.py", "")
+    _write(src / "pkg" / "orchestration" / "engine.py", "class Engine: pass\n")
+
+    test_cli = _write(tests / "cli" / "test_cli.py", "from pkg.cli.main import main\n")
+    test_pkg_main = _write(tests / "cli" / "test_pkg_main.py", "from pkg import main\n")
+    test_pkg_mod = _write(tests / "cli" / "test_pkg_mod.py", "import pkg\n")
+    test_container = _write(
+        tests / "core" / "test_container.py", "from pkg import build_container\n"
+    )
+    test_engine = _write(
+        tests / "orchestration" / "test_engine.py",
+        "from pkg.orchestration.engine import Engine\n",
+    )
+
+    # Default: editing cli/validate.py selects CLI tests + `from pkg import main` + `import pkg`,
+    # while ignoring unrelated `from pkg import build_container` and `pkg.orchestration.engine`.
+    affected = find_affected_test_files(
+        changed_files=frozenset({validate_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+    )
+    assert affected == frozenset({test_cli, test_pkg_main, test_pkg_mod})
+
+    # AC 4: strict_init_ancestors=True restores unconditional parent-package propagation.
+    affected_strict = find_affected_test_files(
+        changed_files=frozenset({validate_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        strict_init_ancestors=True,
+    )
+    assert affected_strict == frozenset(
+        {test_cli, test_pkg_main, test_pkg_mod, test_container, test_engine}
+    )
+
+    # AC 2: directly editing pkg/__init__.py invalidates ALL consumers of pkg and pkg.*.
+    affected_direct_init = find_affected_test_files(
+        changed_files=frozenset({pkg_init}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+    )
+    assert affected_direct_init == frozenset(
+        {test_cli, test_pkg_main, test_pkg_mod, test_container, test_engine}
+    )
+
+
+def test_side_effect_init_propagates_to_all_package_consumers(tmp_path: Path) -> None:
+    """AC 3: Top-level executable side effects in __init__.py preserve ancestor propagation."""
+    root = tmp_path.resolve()
+    src = root / "src"
+    tests = root / "tests"
+
+    _write(
+        src / "pkg" / "__init__.py",
+        "from pkg.registry import register_all\nregister_all()\n",
+    )
+    registry_py = _write(src / "pkg" / "registry.py", "def register_all(): pass\n")
+    _write(src / "pkg" / "orchestration" / "__init__.py", "")
+    _write(src / "pkg" / "orchestration" / "engine.py", "class Engine: pass\n")
+
+    test_engine = _write(
+        tests / "orchestration" / "test_engine.py",
+        "from pkg.orchestration.engine import Engine\n",
+    )
+
+    affected = find_affected_test_files(
+        changed_files=frozenset({registry_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+    )
+    assert affected == frozenset({test_engine})
+
+
+def test_multi_hop_barrel_and_cycle_safety(tmp_path: Path) -> None:
+    """AC 5 (graph): Multi-hop barrel resolves to concrete module; cyclic barrels terminate."""
+    root = tmp_path.resolve()
+    src = root / "src"
+    tests = root / "tests"
+
+    _write(
+        src / "pkg" / "__init__.py",
+        "from pkg.sub import Thing\nfrom pkg.other import Other\n",
+    )
+    _write(src / "pkg" / "sub" / "__init__.py", "from .impl import Thing\n")
+    impl_py = _write(src / "pkg" / "sub" / "impl.py", "class Thing: pass\n")
+    _write(src / "pkg" / "other.py", "class Other: pass\n")
+
+    # Cyclic barrel re-exports must not infinite-loop
+    _write(src / "cyc_a" / "__init__.py", "from cyc_b import Loop\n")
+    _write(src / "cyc_b" / "__init__.py", "from cyc_a import Loop\n")
+
+    test_thing = _write(tests / "test_thing.py", "from pkg import Thing\n")
+    _write(tests / "test_other.py", "from pkg import Other\n")
+    test_cyc = _write(tests / "test_cyc.py", "from cyc_a import Loop\n")
+
+    affected = find_affected_test_files(
+        changed_files=frozenset({impl_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+    )
+    assert affected == frozenset({test_thing})
+
+    # Direct edit to cyc_a/__init__.py still selects test_cyc cleanly
+    affected_cyc = find_affected_test_files(
+        changed_files=frozenset({(src / "cyc_a" / "__init__.py").resolve()}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+    )
+    assert affected_cyc == frozenset({test_cyc})
+
+
+def test_non_test_helper_filtered_from_selected_tests_while_propagating(tmp_path: Path) -> None:
+    """AC 6: Helper modules under tests/ propagate BFS edges but are excluded from selection."""
+    root = tmp_path.resolve()
+    src = root / "src"
+    tests = root / "tests"
+
+    auth_py = _write(src / "pkg" / "auth.py", "def login(): return True\n")
+    fake_py = _write(tests / "fakes" / "auth_fake.py", "from pkg.auth import login\n")
+    test_login = _write(
+        tests / "web" / "test_login.py", "from tests.fakes.auth_fake import login\n"
+    )
+    custom_spec = _write(
+        tests / "web" / "spec_login.py", "from tests.fakes.auth_fake import login\n"
+    )
+
+    # Editing src/pkg/auth.py selects ONLY test_login.py (excludes auth_fake.py and spec_login.py)
+    affected_from_src = find_affected_test_files(
+        changed_files=frozenset({auth_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+    )
+    assert affected_from_src == frozenset({test_login})
+
+    # Editing tests/fakes/auth_fake.py directly selects ONLY test_login.py
+    affected_from_fake = find_affected_test_files(
+        changed_files=frozenset({fake_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+    )
+    assert affected_from_fake == frozenset({test_login})
+
+    # Custom test_file_globs honors custom test filename patterns
+    affected_custom = find_affected_test_files(
+        changed_files=frozenset({auth_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        test_file_globs=("spec_*.py",),
+    )
+    assert affected_custom == frozenset({custom_spec})
+
+
+def test_deleted_module_under_package_with_init_still_selects_test(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    src = root / "src"
+    tests = root / "tests"
+
+    _write(src / "pkg" / "core" / "__init__.py", "")
+    deleted_a = (src / "pkg" / "core" / "a.py").resolve(strict=False)
+    test_a = _write(tests / "core" / "test_a.py", "from pkg.core import a\n")
+
+    affected = find_affected_test_files(
+        changed_files=frozenset({deleted_a}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+    )
+    assert affected == frozenset({test_a})

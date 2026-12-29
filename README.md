@@ -87,7 +87,9 @@ pytest --impacted-only --impact-report=artifacts/impact.json
 base_ref = "origin/main"
 src_roots = ["src"]
 test_roots = ["tests"]
+test_file_globs = ["test_*.py", "*_test.py"]
 empty_exit_zero = true
+strict_init_ancestors = false
 global_invalidators = [
     "pyproject.toml",
     "poetry.lock",
@@ -119,7 +121,20 @@ sync_config_globs = [
 sync_scanners = ["string_refs", "entry_points", "config_files"]
 ```
 
-When `--impacted-only` intentionally filters out all test files (e.g., a docs-only edit), `empty_exit_zero = true` converts pytest's exit code `5` (`NO_TESTS_COLLECTED`) to `0` (`OK`). Set `empty_exit_zero = false` to preserve native exit code `5`.
+- **`empty_exit_zero`** (`true` by default): When `--impacted-only` intentionally filters out all test files (e.g., a docs-only edit), converts pytest's exit code `5` (`NO_TESTS_COLLECTED`) to `0` (`OK`). Set `empty_exit_zero = false` to preserve native exit code `5`.
+- **`test_file_globs`** (`["test_*.py", "*_test.py"]` by default): Basename or worktree-relative glob patterns identifying actual test modules under `test_roots`. Non-test helper modules (`tests/fakes/*.py`, `tests/helpers.py`, `tests/support.py`) remain in the dependency graph so edits propagate transitively to importing tests, while only files matching `test_file_globs` are reported in `selected_test_files`.
+- **`strict_init_ancestors`** (`false` by default): Controls parent-package ancestor pruning for package `__init__.py` files (see [Barrel `__init__.py` Precision & Ancestor Pruning](#barrel-__init__py-precision--ancestor-pruning)). Set `strict_init_ancestors = true` to restore unconditional parent-package prefix edges.
+
+## Barrel `__init__.py` Precision & Ancestor Pruning
+
+Large Python modular monoliths commonly re-export unrelated public symbols from a top-level barrel `src/<pkg>/__init__.py`. During its single-pass AST analysis, `pytest-ast-impact` avoids unnecessary whole-repository fan-out while preserving 100% soundness:
+
+- **Symbol-level barrel resolution:** Imports like `from pkg import build_container` resolve through pure re-export chains in `__init__.py` directly to the concrete owning module (e.g., `pkg.composition.container`), so editing an unrelated re-exported symbol (`pkg.cli.main`) does not invalidate `build_container` consumers.
+- **Ancestor-prefix pruning:** Submodule imports (`from pkg.orchestration.engine import Engine`) do not automatically subscribe to pure ancestor packages (`pkg`, `pkg.orchestration`).
+- **Soundness guarantees:**
+  - Directly modifying or deleting a package's `__init__.py` in `git diff` still invalidates all consumers of that package and its submodules.
+  - Any `__init__.py` containing top-level executable side effects (e.g., plugin registration calls, router wiring, or loops) automatically preserves ancestor propagation.
+  - Setting `strict_init_ancestors = true` restores unconditional parent-package prefix propagation globally.
 
 ## Dependency Injection (DI) Support
 
@@ -129,12 +144,12 @@ When `--impacted-only` intentionally filters out all test files (e.g., a docs-on
    - `subtype`: links concrete subclasses (`class PostgresRepo(UserRepo)`) back to their base/interface modules (ignoring common stdlib/framework bases like `abc.ABC`, `typing.Protocol`, `pydantic.BaseModel`).
    - `fastapi`: tracks `Depends(...)`, `Security(...)`, and `app.dependency_overrides[orig] = override`.
    - `dependency_injector`: tracks `providers.Factory/Singleton/...` registrations and `container.wire(...)`.
-   - `injector_punq`: tracks `binder.bind(...)`, `@provider`, and `container.register(...)` (including `container_modules` overrides).
+   - `injector_punq`: tracks `binder.bind(...)` and `container.register(...)` (including `container_modules` overrides).
    - `pytest_plugins`: tracks `pytest_plugins = [...]` declarations in `conftest.py` and test files.
    - **Third-party adapters:** Register custom adapters via the `pytest_ast_impact.di_adapters` Python entry-point group.
 
 2. **Layer 2 — Static Binding Sync (`pytest-ast-impact-sync` & `.ast-impact-bindings.toml`)**:
-   For dynamic string-based imports (`importlib.import_module(...)`, `pkgutil`, `entry_points`, or YAML/JSON/TOML/INI config files referencing Python modules), run the included static sync CLI to generate a deterministic `.ast-impact-bindings.toml` file:
+   For dynamic string-based imports (`importlib.import_module(...)`, `import_string(...)`, dotted module string literals, `entry_points`, or YAML/JSON/TOML/INI config files referencing Python modules), run the included static sync CLI to generate a deterministic `.ast-impact-bindings.toml` file:
 
    ```bash
    # Generate or update .ast-impact-bindings.toml
@@ -152,17 +167,21 @@ When `--impacted-only` intentionally filters out all test files (e.g., a docs-on
    ```yaml
    repos:
      - repo: https://github.com/jasonwmcswain/pytest-ast-impact
-       rev: v0.2.0
+       rev: v0.3.0
        hooks:
          - id: pytest-ast-impact-sync
    ```
 
-Set `[tool.pytest_ast_impact.di] enabled = false` to disable both Layer 1 adapters and Layer 2 `.ast-impact-bindings.toml` loading (restoring pure import-graph v0.1.0 behavior). Any malformed bindings file, unknown adapter name, or adapter failure safely triggers `full_fallback` with a pytest warning.
+3. **Unmatched `sync_config_globs` Diagnostics**:
+   If a changed file matches `[tool.pytest_ast_impact.di].sync_config_globs` (for example, `config/app.yaml`) but has zero matching `[file_deps]` entries in `.ast-impact-bindings.toml` and zero matching `[tool.pytest_ast_impact.extra_deps]` rules, `pytest-ast-impact` reports it under `diagnostics:` in `--impact-explain` and records the relative path in the top-level `"unmatched_sync_configs"` list in `--impact-report` JSON.
+
+Set `[tool.pytest_ast_impact.di] enabled = false` to disable both Layer 1 adapters and Layer 2 `.ast-impact-bindings.toml` loading (restoring pure import-graph behavior). Any malformed bindings file, unknown adapter name, or adapter failure safely triggers `full_fallback` with a pytest warning.
 
 ## Documentation
 
-- **Core Design Specification:** [docs/superpowers/specs/2026-12-28-pytest-ast-impact-design.md](docs/superpowers/specs/2026-12-28-pytest-ast-impact-design.md)
-- **DI Adapter Architecture Specification:** [docs/superpowers/specs/2026-12-28-di-adapter-architecture-design.md](docs/superpowers/specs/2026-12-28-di-adapter-architecture-design.md)
+- **Core Design Specification (v0.1.0):** [docs/superpowers/specs/2026-12-28-pytest-ast-impact-design.md](docs/superpowers/specs/2026-12-28-pytest-ast-impact-design.md)
+- **DI Adapter Architecture Specification (v0.2.0):** [docs/superpowers/specs/2026-12-28-di-adapter-architecture-design.md](docs/superpowers/specs/2026-12-28-di-adapter-architecture-design.md)
+- **Barrel Precision, Ancestor Pruning & Diagnostics Specification (v0.3.0):** [docs/superpowers/specs/2026-12-28-v03-precision-improvements-design.md](docs/superpowers/specs/2026-12-28-v03-precision-improvements-design.md)
 - **Phased Roadmap:** [docs/ROADMAP.md](docs/ROADMAP.md)
 - **Implementation Plan:** [docs/superpowers/plans/2026-12-28-pytest-ast-impact.md](docs/superpowers/plans/2026-12-28-pytest-ast-impact.md)
 

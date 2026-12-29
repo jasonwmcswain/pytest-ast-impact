@@ -929,6 +929,7 @@ def test_di_enabled_false_disables_layer1_and_layer2(pytester: pytest.Pytester) 
     payload = json.loads(report_path.read_text(encoding="utf-8"))
     assert payload["mode"] == "filtered"
     assert payload["selected_test_files"] == []
+    assert payload["unmatched_sync_configs"] == []
     assert payload["di"] == {
         "enabled": False,
         "adapters": [],
@@ -936,3 +937,301 @@ def test_di_enabled_false_disables_layer1_and_layer2(pytester: pytest.Pytester) 
         "edges_indexed": 0,
         "edges_traversed": 0,
     }
+
+
+def _create_barrel_monolith_repo(
+    repo: Path,
+    *,
+    init_body: str | None = None,
+    extra_pyproject: str = "",
+) -> Path:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+
+    pyproject_text = '[tool.pytest.ini_options]\npythonpath = ["src"]\n' + (
+        "\n" + extra_pyproject.strip() + "\n" if extra_pyproject.strip() else ""
+    )
+    _write(repo / "pyproject.toml", pyproject_text)
+
+    default_init = (
+        "from pkg.cli.main import main\n"
+        "from pkg.composition.container import build_container\n\n"
+        '__all__ = ["build_container", "main"]\n'
+    )
+    _write(repo / "src" / "pkg" / "__init__.py", default_init if init_body is None else init_body)
+    _write(repo / "src" / "pkg" / "cli" / "__init__.py", "")
+    _write(
+        repo / "src" / "pkg" / "cli" / "validate.py",
+        "def is_valid(val: str) -> bool:\n    return bool(val)\n",
+    )
+    _write(
+        repo / "src" / "pkg" / "cli" / "main.py",
+        "from pkg.cli.validate import is_valid\n\n"
+        "def main(arg: str = 'ok') -> bool:\n    return is_valid(arg)\n",
+    )
+    _write(repo / "src" / "pkg" / "composition" / "__init__.py", "")
+    _write(
+        repo / "src" / "pkg" / "composition" / "container.py",
+        "def build_container() -> dict[str, str]:\n    return {'env': 'test'}\n",
+    )
+    _write(repo / "src" / "pkg" / "orchestration" / "__init__.py", "")
+    _write(
+        repo / "src" / "pkg" / "orchestration" / "engine.py",
+        "class Engine:\n    def run(self) -> str:\n        return 'done'\n",
+    )
+
+    _write(
+        repo / "tests" / "cli" / "test_cli.py",
+        "from pkg.cli.main import main\n\ndef test_cli():\n    assert main('hi') is True\n",
+    )
+    _write(
+        repo / "tests" / "test_barrel_main.py",
+        "from pkg import main\n\ndef test_barrel_main():\n    assert main('hi') is True\n",
+    )
+    _write(
+        repo / "tests" / "core" / "test_container.py",
+        "from pkg import build_container\n\n"
+        "def test_container():\n    assert build_container()['env'] == 'test'\n",
+    )
+    _write(
+        repo / "tests" / "orchestration" / "test_engine.py",
+        "from pkg.orchestration.engine import Engine\n\n"
+        "def test_engine():\n    assert Engine().run() == 'done'\n",
+    )
+
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "initial barrel monolith")
+    return repo.resolve()
+
+
+def test_barrel_and_ancestor_pruning_monolith_end_to_end(pytester: pytest.Pytester) -> None:
+    repo = _create_barrel_monolith_repo(pytester.path)
+    _write(
+        repo / "src" / "pkg" / "cli" / "validate.py",
+        "def is_valid(val: str) -> bool:\n    return bool(val)\n# edit\n",
+    )
+    report_path = repo / "barrel_report.json"
+
+    result = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+        f"--impact-report={report_path}",
+    )
+    assert result.ret == pytest.ExitCode.OK
+    result.assert_outcomes(passed=2)
+
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    assert payload["mode"] == "filtered"
+    assert payload["selected_test_files"] == [
+        "tests/cli/test_cli.py",
+        "tests/test_barrel_main.py",
+    ]
+    assert payload["unmatched_sync_configs"] == []
+
+
+def test_non_test_helper_filtered_from_selected_test_files_and_propagates(
+    pytester: pytest.Pytester,
+) -> None:
+    repo = _create_monolith_repo(pytester.path)
+    _write(
+        repo / "src" / "pkg" / "auth.py",
+        "def authenticate(user: str) -> bool:\n    return user == 'alice'\n",
+    )
+    _write(repo / "tests" / "fakes" / "__init__.py", "")
+    _write(
+        repo / "tests" / "fakes" / "auth_fake.py",
+        "from pkg.auth import authenticate\n\n"
+        "def fake_login(user: str) -> bool:\n    return authenticate(user)\n",
+    )
+    _write(
+        repo / "tests" / "web" / "test_login.py",
+        "from fakes.auth_fake import fake_login\n\n"
+        "def test_login():\n    assert fake_login('alice') is True\n",
+    )
+    _write(
+        repo / "pyproject.toml",
+        '[tool.pytest.ini_options]\npythonpath = ["src", "tests"]\n',
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add auth module, fake helper, and login test")
+
+    # 1. Editing src/pkg/auth.py propagates through tests/fakes/auth_fake.py to test_login.py,
+    #    while excluding tests/fakes/auth_fake.py from selected_test_files.
+    _write(
+        repo / "src" / "pkg" / "auth.py",
+        "def authenticate(user: str) -> bool:\n    return user == 'alice'\n# edit\n",
+    )
+    report_src = repo / "helper_src_report.json"
+    result_src = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+        f"--impact-report={report_src}",
+    )
+    assert result_src.ret == pytest.ExitCode.OK
+    result_src.assert_outcomes(passed=1)
+    payload_src = json.loads(report_src.read_text(encoding="utf-8"))
+    assert payload_src["selected_test_files"] == ["tests/web/test_login.py"]
+    assert "tests/fakes/auth_fake.py" not in payload_src["selected_test_files"]
+
+    # Commit the auth edit, then edit tests/fakes/auth_fake.py directly
+    _git(repo, "commit", "-am", "commit auth edit")
+    _write(
+        repo / "tests" / "fakes" / "auth_fake.py",
+        "from pkg.auth import authenticate\n\n"
+        "def fake_login(user: str) -> bool:\n    return authenticate(user)\n# helper edit\n",
+    )
+    report_helper = repo / "helper_direct_report.json"
+    result_helper = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+        f"--impact-report={report_helper}",
+    )
+    assert result_helper.ret == pytest.ExitCode.OK
+    result_helper.assert_outcomes(passed=1)
+    payload_helper = json.loads(report_helper.read_text(encoding="utf-8"))
+    assert payload_helper["selected_test_files"] == ["tests/web/test_login.py"]
+
+
+def test_side_effect_init_propagates_to_all_package_consumers(pytester: pytest.Pytester) -> None:
+    side_effect_init = (
+        "from pkg.cli.main import main\n"
+        "from pkg.composition.container import build_container\n\n"
+        "def _register_all() -> None:\n"
+        "    return None\n\n"
+        "_register_all()\n"
+    )
+    repo = _create_barrel_monolith_repo(pytester.path, init_body=side_effect_init)
+    _write(
+        repo / "src" / "pkg" / "cli" / "validate.py",
+        "def is_valid(val: str) -> bool:\n    return bool(val)\n# edit\n",
+    )
+    report_path = repo / "side_effect_report.json"
+
+    result = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+        f"--impact-report={report_path}",
+    )
+    assert result.ret == pytest.ExitCode.OK
+    result.assert_outcomes(passed=4)
+
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    assert payload["selected_test_files"] == [
+        "tests/cli/test_cli.py",
+        "tests/core/test_container.py",
+        "tests/orchestration/test_engine.py",
+        "tests/test_barrel_main.py",
+    ]
+
+
+def test_strict_init_ancestors_opt_in_restores_parent_package_propagation(
+    pytester: pytest.Pytester,
+) -> None:
+    repo = _create_barrel_monolith_repo(
+        pytester.path,
+        extra_pyproject="[tool.pytest_ast_impact]\nstrict_init_ancestors = true",
+    )
+    _write(
+        repo / "src" / "pkg" / "cli" / "validate.py",
+        "def is_valid(val: str) -> bool:\n    return bool(val)\n# edit\n",
+    )
+    report_path = repo / "strict_init_report.json"
+
+    result = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+        f"--impact-report={report_path}",
+    )
+    assert result.ret == pytest.ExitCode.OK
+    result.assert_outcomes(passed=4)
+
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    assert payload["selected_test_files"] == [
+        "tests/cli/test_cli.py",
+        "tests/core/test_container.py",
+        "tests/orchestration/test_engine.py",
+        "tests/test_barrel_main.py",
+    ]
+
+
+def test_unmatched_sync_config_diagnostic_and_extra_deps_suppression(
+    pytester: pytest.Pytester,
+) -> None:
+    repo = _create_monolith_repo(pytester.path)
+    _write(repo / "config" / "app.yaml", "feature_flag: true\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add config/app.yaml")
+
+    # 1. Unmatched config edit emits diagnostic note in --impact-explain and JSON report
+    _write(repo / "config" / "app.yaml", "feature_flag: false\n")
+    report_unmatched = repo / "unmatched_sync.json"
+    result_unmatched = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+        "--impact-explain",
+        f"--impact-report={report_unmatched}",
+    )
+    assert result_unmatched.ret == pytest.ExitCode.OK
+    result_unmatched.stdout.fnmatch_lines(
+        [
+            "*diagnostics:*",
+            "*sync_config_globs matched config/app.yaml but 0 DI bindings referenced it*",
+        ]
+    )
+    payload_unmatched = json.loads(report_unmatched.read_text(encoding="utf-8"))
+    assert payload_unmatched["selected_test_files"] == []
+    assert payload_unmatched["unmatched_sync_configs"] == ["config/app.yaml"]
+
+    # 2. Covering config/app.yaml via extra_deps clears unmatched_sync_configs and selects tests
+    _write(
+        repo / "pyproject.toml",
+        '[tool.pytest.ini_options]\npythonpath = ["src"]\n\n'
+        '[tool.pytest_ast_impact.extra_deps]\n"config/app.yaml" = ["tests/cli/test_c.py"]\n',
+    )
+    _git(repo, "commit", "-am", "cover config/app.yaml with extra_deps")
+
+    _write(repo / "config" / "app.yaml", "feature_flag: true\n")
+    report_covered = repo / "covered_sync.json"
+    result_covered = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
+        "-p",
+        "pytest_ast_impact.plugin",
+        "--impacted-only",
+        "--impact-base-ref=main",
+        "--impact-explain",
+        f"--impact-report={report_covered}",
+    )
+    assert result_covered.ret == pytest.ExitCode.OK
+    result_covered.assert_outcomes(passed=1)
+    assert "diagnostics:" not in result_covered.stdout.str()
+
+    payload_covered = json.loads(report_covered.read_text(encoding="utf-8"))
+    assert payload_covered["selected_test_files"] == ["tests/cli/test_c.py"]
+    assert payload_covered["unmatched_sync_configs"] == []

@@ -586,3 +586,62 @@ def test_max_fanout_warn_triggers_for_broad_subtype_base_class(
     assert any(
         "app.core.base" in rec.message and "subtype" in rec.message for rec in caplog.records
     )
+
+
+def test_barrel_imported_subtype_adapter_recall_and_single_pass_parse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC 5 (DI): Barrel-imported interfaces resolve to concrete module in a single AST pass."""
+    root = tmp_path.resolve()
+    src = root / "src"
+    tests = root / "tests"
+
+    pkg_init = _write(
+        src / "pkg" / "__init__.py",
+        "from pkg.ports import UserRepo\nfrom pkg.other import OtherThing\n",
+    )
+    ports_init = _write(src / "pkg" / "ports" / "__init__.py", "from .repo import UserRepo\n")
+    repo_py = _write(
+        src / "pkg" / "ports" / "repo.py",
+        "from typing import Protocol\nclass UserRepo(Protocol): pass\n",
+    )
+    other_py = _write(src / "pkg" / "other.py", "class OtherThing: pass\n")
+    pg_py = _write(
+        src / "pkg" / "repos" / "pg.py",
+        "from pkg import UserRepo\nclass PgUserRepo(UserRepo): pass\n",
+    )
+    test_users = _write(tests / "test_users.py", "from pkg import UserRepo\n")
+    test_other = _write(tests / "test_other.py", "from pkg import OtherThing\n")
+
+    # Verify build_analysis_context rewrites barrel symbol_imports to concrete owning module
+    ctx = build_analysis_context(root, [src], [tests], di_cfg=DIConfig(enabled=True))
+    assert ctx.modules["pkg.repos.pg"].symbol_imports["UserRepo"] == "pkg.ports.repo.UserRepo"
+
+    # Verify SubtypeAdapter traverses barrel-imported interface with single-pass AST parsing
+    parse_counts: Counter[Path] = Counter()
+    real_parse = graph_mod._parse_file
+
+    def _counting_parse(file_path: Path) -> ast.AST | None:
+        parse_counts[file_path.resolve()] += 1
+        return real_parse(file_path)
+
+    monkeypatch.setattr(graph_mod, "_parse_file", _counting_parse)
+
+    affected, summary = analyze_impact_graph(
+        changed_files=frozenset({pg_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        di_cfg=DIConfig(enabled=True, adapters=("subtype",)),
+    )
+
+    assert affected == frozenset({test_users})
+    assert test_other not in affected
+    assert summary is not None
+    assert any(
+        "subtype: pkg.repos.pg -> pkg.ports.repo" in edge for edge in summary.traversed_edges
+    )
+    for expected_file in (pkg_init, ports_init, repo_py, other_py, pg_py, test_users, test_other):
+        assert parse_counts[expected_file] == 1, (
+            f"Expected single AST parse for {expected_file}, got {parse_counts[expected_file]}"
+        )
