@@ -1,5 +1,22 @@
 # `pytest-ast-impact`
 
+[![CI](https://github.com/jasonwmcswain/pytest-ast-impact/actions/workflows/ci.yml/badge.svg)](https://github.com/jasonwmcswain/pytest-ast-impact/actions/workflows/ci.yml)
+[![Publish to PyPI](https://github.com/jasonwmcswain/pytest-ast-impact/actions/workflows/publish.yml/badge.svg)](https://github.com/jasonwmcswain/pytest-ast-impact/actions/workflows/publish.yml)
+[![PyPI version](https://img.shields.io/pypi/v/pytest-ast-impact)](https://pypi.org/project/pytest-ast-impact/)
+[![Python Versions](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue)](https://pypi.org/project/pytest-ast-impact/)
+[![Pytest Compatibility](https://img.shields.io/badge/pytest-%3E%3D7.0-blue)](https://docs.pytest.org/)
+[![License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
+
+<!-- METRICS-BADGES:START -->
+[![Coverage](https://img.shields.io/badge/coverage-90.3%25-brightgreen)](https://github.com/jasonwmcswain/pytest-ast-impact/actions/workflows/ci.yml)
+[![Pass Rate](https://img.shields.io/badge/pass%20rate-100%25-brightgreen)](https://github.com/jasonwmcswain/pytest-ast-impact/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/tests-86%20passed-brightgreen)](https://github.com/jasonwmcswain/pytest-ast-impact/actions/workflows/ci.yml)
+<!-- METRICS-BADGES:END -->
+[![Type Check](https://img.shields.io/badge/mypy-strict-blue)](https://github.com/jasonwmcswain/pytest-ast-impact/actions/workflows/ci.yml)
+[![Code Style & Security](https://img.shields.io/badge/ruff-lint%20%2B%20bandit-261230?logo=ruff)](https://github.com/jasonwmcswain/pytest-ast-impact/actions/workflows/ci.yml)
+[![Typing](https://img.shields.io/badge/typing-PEP%20561-blue)](src/pytest_ast_impact/py.typed)
+[![Runtime Dependencies](https://img.shields.io/badge/runtime%20deps-pytest%20only-brightgreen)](pyproject.toml)
+
 Stateless, worktree-safe AST-based Regression Test Selection (RTS) plugin for `pytest`.
 
 Built for large Python modular monoliths (10,000+ tests) and concurrent agent workflows running in isolated `git worktree` environments — zero coverage baseline, zero `.testmondata` database, and pre-import filtering via `pytest_ignore_collect`.
@@ -12,9 +29,25 @@ Built for large Python modular monoliths (10,000+ tests) and concurrent agent wo
 - **Fail-safe defaults:** Automatically falls back to collecting the full test suite (`full_fallback`) when `conftest.py`, `pyproject.toml`, lockfiles, configured `fallback_globs`, or Git metadata errors occur.
 - **Deterministic & auditable:** Includes concise pytest header summaries, `--impact-explain`, and machine-readable `--impact-report` JSON output.
 
+## Safety & Verification Guarantees
+
+Every push and pull request is verified in [GitHub Actions CI](https://github.com/jasonwmcswain/pytest-ast-impact/actions/workflows/ci.yml):
+
+- **Enforced coverage floor (`>=90%`):** Measured via `pytest-cov` with live badges automatically updated on `main`.
+- **Cross-version matrix:** Tested against Python `3.11`, `3.12`, and `3.13` as well as `pytest 7.x` and latest `pytest`.
+- **Static & security checks:** Strict `mypy` type checking (`strict = true`), PEP 561 `py.typed` marker, `ruff` formatting/linting, and `flake8-bandit` (`S`) security rules.
+- **Zero extra runtime dependencies:** Uses Python's standard library and `pytest>=7.0` only — minimal supply-chain surface.
+- **Fail-safe selection contract:** Any Git error, missing `base_ref`, invalid configuration, or global invalidator triggers `full_fallback` rather than silently skipping tests.
+
 ## Installation
 
 Requires Python `>=3.11` and `pytest>=7.0` (zero additional runtime dependencies).
+
+```bash
+pip install pytest-ast-impact
+```
+
+Or for local development:
 
 ```bash
 pip install -e .
