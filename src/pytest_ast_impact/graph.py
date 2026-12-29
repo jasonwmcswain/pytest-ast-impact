@@ -1206,7 +1206,12 @@ def analyze_impact_graph_detailed(
                     mod_info.tree, normalized_changed_lines.get(normalized)
                 )
                 if mapped is not None:
-                    seed_syms = set(mapped)
+                    sym_graph = _get_symbol_graph(normalized)
+                    if sym_graph is not None:
+                        expanded = sym_graph.expand_local_dirty_symbols(mapped)
+                        seed_syms = set(expanded) if expanded is not None else None
+                    else:
+                        seed_syms = set(mapped)
 
         if src_root is not None and not is_test_primary and normalized.name != "conftest.py":
             changed_mod = path_to_module(normalized, src_root)

@@ -523,3 +523,35 @@ class TestIsSubtypeOnlyConsumer:
             barrel_map=barrel_map,
         )
         assert is_subtype_only_consumer(mod.tree, "pkg.tickets.protocols", mod, known) is True
+
+
+def test_import_time_expressions_in_defaults_and_class_bodies_taint_top_level() -> None:
+    source = (
+        "from pkg.dep import compute_default, my_dec\n"
+        "\n"
+        "def func_with_default(x=compute_default()):\n"
+        "    return x\n"
+        "\n"
+        "class MyClass:\n"
+        "    VALUE = compute_default()\n"
+        "\n"
+        "    @my_dec\n"
+        "    def method(self, y=compute_default()):\n"
+        "        return y\n"
+    )
+    tree = ast.parse(source)
+    known = frozenset({"pkg", "pkg.dep", "pkg.consumer"})
+    sym_imports = {
+        "compute_default": "pkg.dep.compute_default",
+        "my_dec": "pkg.dep.my_dec",
+    }
+    graph = build_module_symbol_graph(
+        tree,
+        current_module="pkg.consumer",
+        is_package=False,
+        symbol_imports=sym_imports,
+        barrel_map={},
+        known_src_modules=known,
+    )
+    assert "*" in graph.inbound_symbol_map.get(("pkg.dep", "compute_default"), frozenset())
+    assert "*" in graph.inbound_symbol_map.get(("pkg.dep", "my_dec"), frozenset())

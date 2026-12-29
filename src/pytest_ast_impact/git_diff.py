@@ -254,7 +254,11 @@ def parse_unified_diff_hunks(diff_text: str) -> dict[str, frozenset[int] | None]
             old_rem = old_count
             new_rem = new_count
             if new_count == 0:
-                lines.add(max(1, new_start))
+                if new_start == 0:
+                    lines.add(1)
+                else:
+                    lines.add(new_start)
+                    lines.add(new_start + 1)
             else:
                 lines.update(range(new_start, new_start + new_count))
 

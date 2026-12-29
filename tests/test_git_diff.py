@@ -212,7 +212,7 @@ def test_parse_unified_diff_pure_deletion() -> None:
         "-# header 2\n"
     )
     assert parse_unified_diff_hunks(diff) == {
-        "src/pkg/a.py": frozenset({10, 1}),
+        "src/pkg/a.py": frozenset({10, 11, 1}),
     }
 
 
@@ -336,7 +336,7 @@ def test_get_changed_lines_untracked_deleted_and_pure_deletion(tmp_path: Path) -
     a_path = (repo / "src" / "pkg" / "a.py").resolve()
     b_path = (repo / "src" / "pkg" / "b.py").resolve(strict=False)
     assert changed_lines == {
-        a_path: frozenset({2}),
+        a_path: frozenset({2, 3}),
         b_path: None,
         untracked_py.resolve(): None,
     }

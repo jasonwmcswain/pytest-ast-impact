@@ -784,3 +784,91 @@ def test_provenance_traces_and_top_three_fanout_hubs(tmp_path: Path) -> None:
         TraceStep(source="pkg.core", target="pkg.hub_a", edge_kind="import", detail=""),
         TraceStep(source="pkg.hub_a", target="tests/test_a0.py", edge_kind="import", detail=""),
     )
+
+
+def test_intra_module_helper_edit_expands_to_public_callers_and_top_level(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    src = root / "src"
+    tests = root / "tests"
+
+    _write(src / "pkg" / "__init__.py", "")
+    service_py = _write(
+        src / "pkg" / "service.py",
+        "def _validate(x: int) -> bool:\n"
+        "    return x >= 0\n"
+        "\n"
+        "def process(x: int) -> bool:\n"
+        "    return _validate(x)\n"
+        "\n"
+        "def unrelated() -> int:\n"
+        "    return 1\n",
+    )
+    test_process = _write(
+        tests / "test_service.py",
+        "from pkg.service import process\n\ndef test_p(): assert process(0)\n",
+    )
+    test_unrelated = _write(
+        tests / "test_unrelated.py",
+        "from pkg.service import unrelated\n\ndef test_u(): assert unrelated() == 1\n",
+    )
+
+    result = analyze_impact_graph_detailed(
+        changed_files=frozenset({service_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        changed_lines={service_py: frozenset({2})},
+        symbol_level_diff=True,
+    )
+    assert result.affected_tests == frozenset({test_process})
+    assert test_unrelated not in result.affected_tests
+
+    # When a top-level statement calls `_validate`, editing `_validate` taints module import
+    # ("*") and must fall back to whole-module dirty so `test_unrelated` is also selected.
+    _write(
+        service_py,
+        "def _validate(x: int) -> bool:\n"
+        "    return x >= 0\n"
+        "\n"
+        "DEFAULT_OK = _validate(1)\n"
+        "\n"
+        "def process(x: int) -> bool:\n"
+        "    return _validate(x)\n"
+        "\n"
+        "def unrelated() -> int:\n"
+        "    return 1\n",
+    )
+    result_top = analyze_impact_graph_detailed(
+        changed_files=frozenset({service_py}),
+        worktree_root=root,
+        src_roots=[src],
+        test_roots=[tests],
+        changed_lines={service_py: frozenset({2})},
+        symbol_level_diff=True,
+    )
+    assert result_top.affected_tests == frozenset({test_process, test_unrelated})
+
+
+def test_pure_deletion_immediately_after_function_falls_back_to_whole_module(
+    tmp_path: Path,
+) -> None:
+    import ast
+
+    from pytest_ast_impact.git_diff import parse_unified_diff_hunks
+    from pytest_ast_impact.symbols import map_changed_lines_to_symbols
+
+    # After deleting `def bar(): return 2` (lines 3-5), git diff -U0 emits `@@ -3,3 +2,0 @@`
+    diff_text = (
+        "diff --git a/src/pkg/mod.py b/src/pkg/mod.py\n"
+        "--- a/src/pkg/mod.py\n"
+        "+++ b/src/pkg/mod.py\n"
+        "@@ -3,3 +2,0 @@\n"
+        "-\n"
+        "-def bar():\n"
+        "-    return 2\n"
+    )
+    hunks = parse_unified_diff_hunks(diff_text)
+    changed_lines = hunks["src/pkg/mod.py"]
+    new_tree = ast.parse("def foo():\n    return 1\n")
+    # Must NOT narrow to {"foo"} — deleting a top-level def must return None (whole-module dirty)
+    assert map_changed_lines_to_symbols(new_tree, changed_lines) is None

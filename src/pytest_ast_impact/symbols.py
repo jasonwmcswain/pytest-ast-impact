@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from pytest_ast_impact.barrel import BarrelExports
 from pytest_ast_impact.di.base import (
@@ -37,6 +37,25 @@ class ModuleSymbolGraph:
     symbol_deps: Mapping[str, frozenset[SymbolRef]]
     inbound_symbol_map: Mapping[tuple[str, str | None], frozenset[str]]
     imported_from_module: Mapping[str, frozenset[str] | None]
+    local_dependents: Mapping[str, frozenset[str]] = field(default_factory=dict)
+
+    def expand_local_dirty_symbols(self, seeds: frozenset[str]) -> frozenset[str] | None:
+        """Expand locally modified symbols to intra-module callers and top-level dependents.
+
+        Returns `None` (whole-module dirty) if any transitive intra-module dependent is
+        top-level module execution (`"*"`).
+        """
+        expanded: set[str] = set(seeds)
+        stack: list[str] = list(seeds)
+        while stack:
+            sym = stack.pop()
+            for dep in self.local_dependents.get(sym, ()):
+                if dep == "*":
+                    return None
+                if dep not in expanded:
+                    expanded.add(dep)
+                    stack.append(dep)
+        return frozenset(expanded)
 
 
 def _stmt_start_lineno(stmt: ast.stmt) -> int:
@@ -574,12 +593,17 @@ def build_module_symbol_graph(
                 refs = direct_symbol_refs.setdefault(stmt.name, set())
                 sibs = symbol_siblings[stmt.name]
                 local_lazy: dict[str, str] = {}
-                # Decorators execute at import time -> record in top_level_refs AND symbol_deps.
-                for dec in stmt.decorator_list:
-                    dec_refs: set[SymbolRef] = set()
-                    dec_sibs: set[str] = set()
+                # Function decorators and default argument expressions execute at import time.
+                func_import_time_nodes: list[ast.AST] = [
+                    *stmt.decorator_list,
+                    *stmt.args.defaults,
+                    *(d for d in stmt.args.kw_defaults if d is not None),
+                ]
+                for hdr_node in func_import_time_nodes:
+                    hdr_refs: set[SymbolRef] = set()
+                    hdr_sibs: set[str] = set()
                     _walk_refs(
-                        dec,
+                        hdr_node,
                         current_module=current_module,
                         is_package=is_package,
                         top_level_bindings=top_level_bindings,
@@ -588,15 +612,15 @@ def build_module_symbol_graph(
                         known_src_modules=known_src_modules,
                         defined_symbols=defined_symbols,
                         imported_from_module=imported_from_module_mut,
-                        refs_out=dec_refs,
-                        siblings_out=dec_sibs,
+                        refs_out=hdr_refs,
+                        siblings_out=hdr_sibs,
                         ignore_lazy_imports=ignore_lazy_imports,
                         inside_def=False,
                     )
-                    top_level_refs_mut.update(dec_refs)
-                    top_level_siblings.update(dec_sibs)
-                    refs.update(dec_refs)
-                    sibs.update(dec_sibs)
+                    top_level_refs_mut.update(hdr_refs)
+                    top_level_siblings.update(hdr_sibs)
+                    refs.update(hdr_refs)
+                    sibs.update(hdr_sibs)
                 _walk_refs(
                     stmt.args,
                     current_module=current_module,
@@ -651,8 +675,8 @@ def build_module_symbol_graph(
                 local_lazy = {}
                 # Class bases, keywords, and decorators execute at import time.
                 for hdr_node in (*stmt.decorator_list, *stmt.bases, *stmt.keywords):
-                    hdr_refs: set[SymbolRef] = set()
-                    hdr_sibs: set[str] = set()
+                    hdr_refs = set()
+                    hdr_sibs = set()
                     _walk_refs(
                         hdr_node,
                         current_module=current_module,
@@ -673,21 +697,81 @@ def build_module_symbol_graph(
                     refs.update(hdr_refs)
                     sibs.update(hdr_sibs)
                 for member in stmt.body:
-                    _walk_refs(
-                        member,
-                        current_module=current_module,
-                        is_package=is_package,
-                        top_level_bindings=top_level_bindings,
-                        local_lazy_bindings=local_lazy,
-                        barrel_map=barrel_map,
-                        known_src_modules=known_src_modules,
-                        defined_symbols=defined_symbols,
-                        imported_from_module=imported_from_module_mut,
-                        refs_out=refs,
-                        siblings_out=sibs,
-                        ignore_lazy_imports=ignore_lazy_imports,
-                        inside_def=isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)),
-                    )
+                    if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        # Method decorators and default arguments execute at class-definition
+                        # (import) time.
+                        method_import_nodes: list[ast.AST] = [
+                            *member.decorator_list,
+                            *member.args.defaults,
+                            *(d for d in member.args.kw_defaults if d is not None),
+                        ]
+                        for m_hdr in method_import_nodes:
+                            m_refs: set[SymbolRef] = set()
+                            m_sibs: set[str] = set()
+                            _walk_refs(
+                                m_hdr,
+                                current_module=current_module,
+                                is_package=is_package,
+                                top_level_bindings=top_level_bindings,
+                                local_lazy_bindings={},
+                                barrel_map=barrel_map,
+                                known_src_modules=known_src_modules,
+                                defined_symbols=defined_symbols,
+                                imported_from_module=imported_from_module_mut,
+                                refs_out=m_refs,
+                                siblings_out=m_sibs,
+                                ignore_lazy_imports=ignore_lazy_imports,
+                                inside_def=False,
+                            )
+                            top_level_refs_mut.update(m_refs)
+                            top_level_siblings.update(m_sibs)
+                            refs.update(m_refs)
+                            sibs.update(m_sibs)
+                        _walk_refs(
+                            member,
+                            current_module=current_module,
+                            is_package=is_package,
+                            top_level_bindings=top_level_bindings,
+                            local_lazy_bindings=local_lazy,
+                            barrel_map=barrel_map,
+                            known_src_modules=known_src_modules,
+                            defined_symbols=defined_symbols,
+                            imported_from_module=imported_from_module_mut,
+                            refs_out=refs,
+                            siblings_out=sibs,
+                            ignore_lazy_imports=ignore_lazy_imports,
+                            inside_def=True,
+                        )
+                    else:
+                        # Skip bare string docstrings; all other class-body statements execute
+                        # at import time when the class is defined.
+                        if (
+                            isinstance(member, ast.Expr)
+                            and isinstance(member.value, ast.Constant)
+                            and isinstance(member.value.value, str)
+                        ):
+                            continue
+                        cb_refs: set[SymbolRef] = set()
+                        cb_sibs: set[str] = set()
+                        _walk_refs(
+                            member,
+                            current_module=current_module,
+                            is_package=is_package,
+                            top_level_bindings=top_level_bindings,
+                            local_lazy_bindings=local_lazy,
+                            barrel_map=barrel_map,
+                            known_src_modules=known_src_modules,
+                            defined_symbols=defined_symbols,
+                            imported_from_module=imported_from_module_mut,
+                            refs_out=cb_refs,
+                            siblings_out=cb_sibs,
+                            ignore_lazy_imports=ignore_lazy_imports,
+                            inside_def=False,
+                        )
+                        top_level_refs_mut.update(cb_refs)
+                        top_level_siblings.update(cb_sibs)
+                        refs.update(cb_refs)
+                        sibs.update(cb_sibs)
                 sibs.discard(stmt.name)
             elif isinstance(stmt, ast.If) and _is_type_checking_guard(stmt.test):
                 _walk_top_level_stmts(stmt.orelse)
@@ -709,6 +793,13 @@ def build_module_symbol_graph(
                 )
 
     _walk_top_level_stmts(tree.body)
+
+    local_dependents_mut: dict[str, set[str]] = defaultdict(set)
+    for sym_name, sibs in symbol_siblings.items():
+        for sib in sibs:
+            local_dependents_mut[sib].add(sym_name)
+    for sib in top_level_siblings:
+        local_dependents_mut[sib].add("*")
 
     # Fixed-point closure over sibling references within the module.
     changed = True
@@ -751,6 +842,7 @@ def build_module_symbol_graph(
             mod: (None if syms is None else frozenset(syms))
             for mod, syms in imported_from_module_mut.items()
         },
+        local_dependents={k: frozenset(v) for k, v in local_dependents_mut.items()},
     )
 
 
