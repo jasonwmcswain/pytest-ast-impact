@@ -8,6 +8,10 @@ version = "0.1.0"
 description = "Stateless, worktree-safe AST-based Regression Test Selection plugin for pytest."
 readme = "README.md"
 license = "Apache-2.0"
+authors = [
+    { name = "Jason McSwain" },
+]
+keywords = ["pytest", "plugin", "ast", "test-selection", "regression-testing", "git-worktree"]
 requires-python = ">=3.11"
 dependencies = [
     "pytest>=7.0",
@@ -23,6 +27,11 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Testing",
 ]
+
+[project.urls]
+Homepage = "https://github.com/jasonwmcswain/pytest-ast-impact"
+Repository = "https://github.com/jasonwmcswain/pytest-ast-impact"
+Issues = "https://github.com/jasonwmcswain/pytest-ast-impact/issues"
 
 [project.entry-points.pytest11]
 ast_impact = "pytest_ast_impact.plugin"

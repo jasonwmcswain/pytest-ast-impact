@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-typecheck:
+    name: Lint & Typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dev tools and package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e . ruff mypy build twine
+      - name: Ruff lint
+        run: ruff check .
+      - name: Ruff format check
+        run: ruff format --check .
+      - name: Mypy strict check
+        run: mypy src tests
+      - name: Build and check distribution
+        run: |
+          python -m build
+          twine check dist/*
+
+  test:
+    name: Tests (Python ${{ matrix.python-version }}, pytest ${{ matrix.pytest-spec }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+        pytest-spec: ["latest"]
+        include:
+          - python-version: "3.11"
+            pytest-spec: "7.x"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ "${{ matrix.pytest-spec }}" = "7.x" ]; then
+            python -m pip install "pytest>=7.0,<8.0"
+          else
+            python -m pip install "pytest>=8.0"
+          fi
+          python -m pip install --no-deps -e .
+      - name: Run pytest suite
+        run: pytest -v

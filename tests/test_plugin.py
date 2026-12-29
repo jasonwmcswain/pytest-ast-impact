@@ -75,7 +75,7 @@ def _create_monolith_repo(
 
 def test_disabled_by_default_runs_all_tests_outside_git(pytester: pytest.Pytester) -> None:
     pytester.makepyfile(test_one="def test_ok(): assert True")
-    result = pytester.runpytest("-p", "pytest_ast_impact.plugin")
+    result = pytester.runpytest("-p", "no:ast_impact", "-p", "pytest_ast_impact.plugin")
     result.assert_outcomes(passed=1)
 
 
@@ -84,6 +84,8 @@ def test_direct_transitive_selection_and_pre_import_ignore(pytester: pytest.Pyte
     _write(repo / "src" / "pkg" / "core" / "a.py", "def value() -> int:\n    return 1\n# edit\n")
 
     result = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
         "-p",
         "pytest_ast_impact.plugin",
         "--impacted-only",
@@ -106,6 +108,8 @@ def test_relative_imports_selected_end_to_end(pytester: pytest.Pytester) -> None
 
     result = pytester.runpytest(
         "-p",
+        "no:ast_impact",
+        "-p",
         "pytest_ast_impact.plugin",
         "--impacted-only",
         "--impact-base-ref=main",
@@ -126,6 +130,8 @@ def test_circular_imports_handled_end_to_end(pytester: pytest.Pytester) -> None:
     )
 
     result = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
         "-p",
         "pytest_ast_impact.plugin",
         "--impacted-only",
@@ -155,6 +161,8 @@ def test_git_worktree_isolation_end_to_end(
     monkeypatch.chdir(worktree)
     result = pytester.runpytest(
         "-p",
+        "no:ast_impact",
+        "-p",
         "pytest_ast_impact.plugin",
         "--impacted-only",
         "--impact-base-ref=main",
@@ -172,6 +180,8 @@ def test_uncommitted_and_untracked_files_selected(pytester: pytest.Pytester) -> 
 
     result = pytester.runpytest(
         "-p",
+        "no:ast_impact",
+        "-p",
         "pytest_ast_impact.plugin",
         "--impacted-only",
         "--impact-base-ref=main",
@@ -185,6 +195,8 @@ def test_global_invalidator_conftest_triggers_full_fallback(pytester: pytest.Pyt
     _write(repo / "tests" / "conftest.py", "import pytest\n")
 
     result = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
         "-p",
         "pytest_ast_impact.plugin",
         "--impacted-only",
@@ -204,6 +216,8 @@ def test_fallback_globs_trigger_full_fallback(pytester: pytest.Pytester) -> None
 
     result = pytester.runpytest(
         "-p",
+        "no:ast_impact",
+        "-p",
         "pytest_ast_impact.plugin",
         "--impacted-only",
         "--impact-base-ref=main",
@@ -218,6 +232,8 @@ def test_zero_change_short_circuit_exit_zero_by_default(pytester: pytest.Pyteste
     _write(repo / "README.md", "# Updated docs only\n")
 
     result = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
         "-p",
         "pytest_ast_impact.plugin",
         "--impacted-only",
@@ -235,6 +251,8 @@ def test_zero_change_short_circuit_exit_five_when_disabled(pytester: pytest.Pyte
     _write(repo / "README.md", "# Updated docs only\n")
 
     result = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
         "-p",
         "pytest_ast_impact.plugin",
         "--impacted-only",
@@ -265,6 +283,8 @@ def test_directory_traversal_and_conftest_fixtures_preserved(pytester: pytest.Py
 
     result = pytester.runpytest(
         "-p",
+        "no:ast_impact",
+        "-p",
         "pytest_ast_impact.plugin",
         "--impacted-only",
         "--impact-base-ref=main",
@@ -284,6 +304,8 @@ def test_extra_deps_selects_mapped_tests_for_non_python_asset(pytester: pytest.P
 
     result = pytester.runpytest(
         "-p",
+        "no:ast_impact",
+        "-p",
         "pytest_ast_impact.plugin",
         "--impacted-only",
         "--impact-base-ref=main",
@@ -298,6 +320,8 @@ def test_deleted_source_module_still_selects_dependent_test(pytester: pytest.Pyt
 
     result = pytester.runpytest(
         "-p",
+        "no:ast_impact",
+        "-p",
         "pytest_ast_impact.plugin",
         "--impacted-only",
         "--impact-base-ref=main",
@@ -310,6 +334,8 @@ def test_deleted_source_module_still_selects_dependent_test(pytester: pytest.Pyt
 def test_missing_base_ref_falls_back_safely_with_warning(pytester: pytest.Pytester) -> None:
     _create_monolith_repo(pytester.path)
     result = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
         "-p",
         "pytest_ast_impact.plugin",
         "--impacted-only",
@@ -331,14 +357,21 @@ def test_invalid_plugin_config_falls_back_safely_with_warning(
 
     result = pytester.runpytest(
         "-p",
+        "no:ast_impact",
+        "-p",
         "pytest_ast_impact.plugin",
         "--impacted-only",
         "--impact-base-ref=main",
         f"--impact-report={report_path}",
     )
     assert result.ret == pytest.ExitCode.OK
-    result.assert_outcomes(passed=3, warnings=1)
-    result.stdout.fnmatch_lines(["*ast-impact: full_fallback (*src_roots*"])
+    result.assert_outcomes(passed=3)
+    result.stdout.fnmatch_lines(
+        [
+            "*ast-impact: full_fallback (*src_roots*",
+            "*pytest-ast-impact falling back to full suite*src_roots*",
+        ]
+    )
 
     payload = json.loads(report_path.read_text(encoding="utf-8"))
     assert payload["mode"] == "full_fallback"
@@ -366,6 +399,8 @@ def test_impact_report_json_and_explain_output(pytester: pytest.Pytester) -> Non
     report_path = repo / "artifacts" / "impact.json"
 
     result = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
         "-p",
         "pytest_ast_impact.plugin",
         "--impacted-only",
@@ -406,6 +441,8 @@ def test_pytest_ignore_collect_respects_user_ignore_flags(pytester: pytest.Pytes
     # Disabled mode: --ignore must still work
     res_disabled = pytester.runpytest(
         "-p",
+        "no:ast_impact",
+        "-p",
         "pytest_ast_impact.plugin",
         "--ignore=tests/cli/test_c.py",
     )
@@ -415,6 +452,8 @@ def test_pytest_ignore_collect_respects_user_ignore_flags(pytester: pytest.Pytes
     # Filtered mode: --ignore must still exclude an otherwise-selected test
     _write(repo / "src" / "pkg" / "core" / "a.py", "def value() -> int:\n    return 1\n# edit\n")
     res_filtered = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
         "-p",
         "pytest_ast_impact.plugin",
         "--impacted-only",
@@ -482,6 +521,8 @@ def test_conftest_fixture_dependency_runs_tests_without_direct_import(
 
     result = pytester.runpytest(
         "-p",
+        "no:ast_impact",
+        "-p",
         "pytest_ast_impact.plugin",
         "--impacted-only",
         "--impact-base-ref=main",
@@ -504,6 +545,8 @@ def test_relative_impact_report_uses_invocation_dir_even_after_chdir(
 
     result = pytester.runpytest(
         "-p",
+        "no:ast_impact",
+        "-p",
         "pytest_ast_impact.plugin",
         "--impacted-only",
         "--impact-base-ref=main",
@@ -520,6 +563,8 @@ def test_unused_test_helper_and_test_init_edit_exit_zero(pytester: pytest.Pytest
     _write(repo / "tests" / "unused_helper.py", "HELPER = 1\n")
 
     result = pytester.runpytest(
+        "-p",
+        "no:ast_impact",
         "-p",
         "pytest_ast_impact.plugin",
         "--impacted-only",
